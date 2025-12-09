@@ -2410,7 +2410,7 @@ class Bot {
     try {
       const thread = await this.findOrCreatePmThread(from);
       if (!thread) {
-        logger.debug(`No PM thread exists for ${from}, skipping message`);
+        logger.warn(`Cannot handle PM from ${from}: PM channel not configured (set privateMessages.channelId in config)`);
         return;
       }
 
