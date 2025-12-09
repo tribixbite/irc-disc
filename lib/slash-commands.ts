@@ -3469,12 +3469,67 @@ export const ircChannelDiscoveryCommand: SlashCommand = {
   }
 };
 
+// DMs command - list all active IRC DM threads from Discord
+export const dmsCommand: SlashCommand = {
+  data: {
+    name: 'irc-dms',
+    description: 'List all active IRC private message threads',
+  },
+
+  async execute(interaction: CommandInteraction, bot: Bot) {
+    await interaction.deferReply({ ephemeral: true });
+
+    try {
+      const threads = await bot.getActivePMThreads();
+
+      const embed = new MessageEmbed()
+        .setTitle('💬 IRC Private Message Threads')
+        .setColor(0xff9900)
+        .setTimestamp();
+
+      if (threads.length === 0) {
+        embed.setDescription('No IRC DM threads found.\n\nTo start a DM with an IRC user, use `/irc-dm nick:username message:Hello!`');
+      } else {
+        // Format each thread with relative time
+        const formatRelativeTime = (date: Date): string => {
+          const seconds = Math.floor((Date.now() - date.getTime()) / 1000);
+          if (seconds < 60) return 'just now';
+          if (seconds < 3600) return `${Math.floor(seconds / 60)}m ago`;
+          if (seconds < 86400) return `${Math.floor(seconds / 3600)}h ago`;
+          if (seconds < 604800) return `${Math.floor(seconds / 86400)}d ago`;
+          return date.toLocaleDateString();
+        };
+
+        const threadLines = threads.slice(0, 25).map(t => {
+          const status = t.archived ? '📁' : '💬';
+          const time = formatRelativeTime(t.lastActivity);
+          return `${status} **${t.ircNick}** - <#${t.threadId}> (${time})`;
+        });
+
+        embed.setDescription(threadLines.join('\n'));
+
+        if (threads.length > 25) {
+          embed.setFooter({ text: `Showing 25 of ${threads.length} threads (sorted by most recent)` });
+        } else {
+          embed.setFooter({ text: `${threads.length} thread${threads.length === 1 ? '' : 's'} total • 💬 active • 📁 archived` });
+        }
+      }
+
+      await interaction.editReply({ embeds: [embed] });
+    } catch (error) {
+      logger.error('Failed to list DM threads:', error);
+      await interaction.editReply({ content: '❌ Failed to fetch DM threads.' });
+    }
+  }
+};
+
 // Export all commands
 export const slashCommands: SlashCommand[] = [
   statusCommand,
   usersCommand,
   pmCommand,
   directPmCommand,
+  dmsCommand,
   reconnectCommand,
   rateLimitCommand,
   metricsCommand,

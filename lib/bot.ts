@@ -863,6 +863,10 @@ class Bot {
       for (const guild of this.discord.guilds.cache.values()) {
         await this.statusNotifications.initializeChannels(guild);
       }
+
+      // Reconstruct PM thread mappings from Discord
+      // This allows recovery on new machines without relying on local database
+      await this.reconstructPMThreadsFromDiscord();
     });
 
     this.discord.on('error', (error) => {
@@ -2156,6 +2160,130 @@ class Bot {
     }
 
     return null;
+  }
+
+  /**
+   * Reconstructs PM thread mappings from Discord on startup.
+   * This allows the bot to recover thread mappings on a new machine without relying on local DB.
+   * Fetches all threads from the PM channel and extracts IRC nicks from thread names.
+   */
+  async reconstructPMThreadsFromDiscord(): Promise<void> {
+    const pmChannel = await this.findPmChannel();
+    if (!pmChannel) {
+      logger.debug('No PM channel configured, skipping thread reconstruction');
+      return;
+    }
+
+    logger.info('🔄 Reconstructing PM thread mappings from Discord...');
+    let reconstructedCount = 0;
+
+    try {
+      // Fetch active threads
+      const activeThreads = await pmChannel.threads.fetchActive();
+      for (const [, thread] of activeThreads.threads) {
+        if (thread.name.startsWith(this.pmThreadPrefix)) {
+          const ircNick = thread.name.substring(this.pmThreadPrefix.length);
+          const nickLower = ircNick.toLowerCase();
+
+          // Only add if not already in cache (don't overwrite more recent data)
+          if (!this.pmThreads.has(nickLower)) {
+            this.pmThreads.set(nickLower, thread.id);
+            // Also save to persistence for future use
+            await this.persistence.savePMThread(ircNick, thread.id, pmChannel.id);
+            reconstructedCount++;
+            logger.debug(`Reconstructed PM thread for ${ircNick}: ${thread.id}`);
+          }
+        }
+      }
+
+      // Fetch archived threads (paginated)
+      let hasMore = true;
+      let before: string | undefined;
+
+      while (hasMore) {
+        const archivedThreads = await pmChannel.threads.fetchArchived({
+          limit: 100,
+          before
+        });
+
+        for (const [, thread] of archivedThreads.threads) {
+          if (thread.name.startsWith(this.pmThreadPrefix)) {
+            const ircNick = thread.name.substring(this.pmThreadPrefix.length);
+            const nickLower = ircNick.toLowerCase();
+
+            if (!this.pmThreads.has(nickLower)) {
+              this.pmThreads.set(nickLower, thread.id);
+              await this.persistence.savePMThread(ircNick, thread.id, pmChannel.id);
+              reconstructedCount++;
+              logger.debug(`Reconstructed archived PM thread for ${ircNick}: ${thread.id}`);
+            }
+          }
+        }
+
+        hasMore = archivedThreads.hasMore ?? false;
+        if (hasMore && archivedThreads.threads.size > 0) {
+          // Get the oldest thread ID for pagination
+          const lastThread = archivedThreads.threads.last();
+          before = lastThread?.id;
+        }
+      }
+
+      logger.info(`✅ PM thread reconstruction complete: ${reconstructedCount} threads recovered from Discord`);
+    } catch (error) {
+      logger.error('Failed to reconstruct PM threads from Discord:', error);
+    }
+  }
+
+  /**
+   * Returns all active PM threads with their IRC nicks and last activity.
+   * Used by /irc dms command to list active conversations.
+   */
+  async getActivePMThreads(): Promise<Array<{ ircNick: string; threadId: string; lastActivity: Date; archived: boolean }>> {
+    const pmChannel = await this.findPmChannel();
+    if (!pmChannel) return [];
+
+    const threads: Array<{ ircNick: string; threadId: string; lastActivity: Date; archived: boolean }> = [];
+
+    try {
+      // Fetch active threads
+      const activeThreads = await pmChannel.threads.fetchActive();
+      for (const [, thread] of activeThreads.threads) {
+        if (thread.name.startsWith(this.pmThreadPrefix)) {
+          const ircNick = thread.name.substring(this.pmThreadPrefix.length);
+          // Get last message timestamp or thread creation time
+          const lastActivity = thread.lastMessage?.createdAt || thread.createdAt || new Date(0);
+          threads.push({
+            ircNick,
+            threadId: thread.id,
+            lastActivity,
+            archived: false
+          });
+        }
+      }
+
+      // Fetch archived threads (first page only for performance)
+      const archivedThreads = await pmChannel.threads.fetchArchived({ limit: 100 });
+      for (const [, thread] of archivedThreads.threads) {
+        if (thread.name.startsWith(this.pmThreadPrefix)) {
+          const ircNick = thread.name.substring(this.pmThreadPrefix.length);
+          const lastActivity = thread.lastMessage?.createdAt || thread.createdAt || new Date(0);
+          threads.push({
+            ircNick,
+            threadId: thread.id,
+            lastActivity,
+            archived: true
+          });
+        }
+      }
+
+      // Sort by last activity (most recent first)
+      threads.sort((a, b) => b.lastActivity.getTime() - a.lastActivity.getTime());
+
+      return threads;
+    } catch (error) {
+      logger.error('Failed to get active PM threads:', error);
+      return [];
+    }
   }
 
   async findOrCreatePmThread(ircNick: string): Promise<ThreadChannel | null> {
