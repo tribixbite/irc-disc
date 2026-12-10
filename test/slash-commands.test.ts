@@ -1,5 +1,13 @@
-import { describe, it, expect } from 'vitest';
-import { slashCommands, statusCommand, usersCommand, s3Command } from '../lib/slash-commands';
+import { describe, it, expect, vi } from 'vitest';
+import {
+  slashCommands,
+  statusCommand,
+  usersCommand,
+  s3Command,
+  handleSlashCommand,
+  handleButtonInteraction,
+} from '../lib/slash-commands';
+import type Bot from '../lib/bot';
 
 // Type helper for testing command data structure
 interface TestCommandOption {
@@ -78,5 +86,56 @@ describe('Slash Commands', () => {
     for (const command of slashCommands) {
       expect(command.data.defaultMemberPermissions).toBeDefined();
     }
+  });
+});
+describe('Slash command guild restriction', () => {
+  const makeBot = (bridged: string[]) =>
+    ({
+      getBridgedGuildIds: vi.fn().mockResolvedValue(new Set(bridged)),
+      metrics: { recordCommand: vi.fn() },
+    }) as unknown as Bot;
+
+  const makeInteraction = (guildId: string | null, extra: Record<string, unknown> = {}) => ({
+    guildId,
+    commandName: 'irc-status',
+    user: { tag: 'someone#0001', id: 'u1' },
+    replied: false,
+    deferred: false,
+    reply: vi.fn().mockResolvedValue(undefined),
+    followUp: vi.fn().mockResolvedValue(undefined),
+    ...extra,
+  });
+
+  it('refuses commands from a guild the bridge does not serve', async () => {
+    const bot = makeBot(['bridged-guild']);
+    const interaction = makeInteraction('other-guild');
+    const execute = vi.spyOn(statusCommand, 'execute');
+
+    await handleSlashCommand(interaction as never, bot);
+
+    expect(execute).not.toHaveBeenCalled();
+    expect(interaction.reply).toHaveBeenCalledWith({
+      content: '❌ This bot does not bridge this server.',
+      ephemeral: true,
+    });
+  });
+
+  it('refuses commands sent outside any guild', async () => {
+    const interaction = makeInteraction(null);
+    await handleSlashCommand(interaction as never, makeBot(['bridged-guild']));
+    expect(interaction.reply).toHaveBeenCalledOnce();
+  });
+
+  it('leaves S3 delete confirmation buttons to their collector', async () => {
+    const interaction = makeInteraction('bridged-guild', { customId: 's3_delete_confirm' });
+    await handleButtonInteraction(interaction as never, makeBot(['bridged-guild']));
+    expect(interaction.reply).not.toHaveBeenCalled();
+  });
+
+  it('never throws when the error reply itself fails (expired interaction)', async () => {
+    const interaction = makeInteraction('other-guild', {
+      reply: vi.fn().mockRejectedValue(new Error('Unknown interaction')),
+    });
+    await expect(handleSlashCommand(interaction as never, makeBot([]))).resolves.toBeUndefined();
   });
 });

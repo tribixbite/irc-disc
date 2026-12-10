@@ -1,6 +1,7 @@
 import {
   CommandInteraction,
   ButtonInteraction,
+  MessageComponentInteraction,
   Permissions,
   MessageEmbed,
   MessageAttachment,
@@ -1468,7 +1469,7 @@ async function handleS3FilesCommands(interaction: CommandInteraction, bot: Bot, 
           .setFooter({ text: 'Use the buttons below to confirm or cancel' });
 
         const confirmButton = new MessageButton()
-          .setCustomId(`s3_delete_confirm_${key}`)
+          .setCustomId('s3_delete_confirm') // key is held in this closure; customIds cap at 100 chars
           .setLabel('Delete File')
           .setStyle('DANGER');
 
@@ -1493,7 +1494,7 @@ async function handleS3FilesCommands(interaction: CommandInteraction, bot: Bot, 
           filter: (i) => i.user.id === interaction.user.id
         });
 
-        collector.on('collect', async (buttonInteraction) => {
+        const handleDeleteConfirmation = async (buttonInteraction: MessageComponentInteraction): Promise<void> => {
           await buttonInteraction.deferUpdate();
 
           if (buttonInteraction.customId === 's3_delete_cancel') {
@@ -1504,7 +1505,7 @@ async function handleS3FilesCommands(interaction: CommandInteraction, bot: Bot, 
               .setTimestamp();
             await interaction.editReply({ embeds: [cancelEmbed], components: [] });
             collector.stop();
-          } else if (buttonInteraction.customId.startsWith('s3_delete_confirm_')) {
+          } else if (buttonInteraction.customId === 's3_delete_confirm') {
             try {
               await uploader.deleteObject(key);
               const successEmbed = new MessageEmbed()
@@ -1524,6 +1525,12 @@ async function handleS3FilesCommands(interaction: CommandInteraction, bot: Bot, 
             }
             collector.stop();
           }
+        };
+
+        collector.on('collect', (buttonInteraction) => {
+          void handleDeleteConfirmation(buttonInteraction).catch((collectError) => {
+            logger.error('S3 delete confirmation failed:', collectError);
+          });
         });
 
         collector.on('end', (collected, reason) => {
@@ -3560,82 +3567,113 @@ export const slashCommands: SlashCommand[] = [
 // Command registration utility
 export async function registerSlashCommands(bot: Bot): Promise<void> {
   try {
-    if (!bot.discord.application) {
+    const application = bot.discord.application;
+    if (!application) {
       logger.error('Discord application not available for command registration');
       return;
     }
 
     const commandData = slashCommands.map(command => command.data);
+    const bridgedGuildIds = await bot.getBridgedGuildIds();
 
-    // Use guild-specific registration for instant availability
-    // Global registration takes up to 1 hour to propagate
-    const guilds = bot.discord.guilds.cache;
-
-    if (guilds.size > 0) {
-      // Register to all guilds the bot is in (instant)
-      let successCount = 0;
-      for (const [guildId, guild] of guilds) {
-        try {
+    // Guild-scoped registration only, and only in guilds the bridge serves. Global commands
+    // would appear in every guild the bot is ever invited to (and propagate for up to an
+    // hour), handing those guilds' admins control of the shared IRC connection.
+    let registered = 0;
+    for (const [guildId, guild] of bot.discord.guilds.cache) {
+      try {
+        if (bridgedGuildIds.has(guildId)) {
           await guild.commands.set(commandData);
-          logger.info(`Registered ${slashCommands.length} slash commands to guild: ${guild.name} (${guildId})`);
-          successCount++;
-        } catch (guildError) {
-          logger.error(`Failed to register commands to guild ${guild.name}:`, guildError);
+          registered++;
+          logger.info(`Registered ${commandData.length} slash commands to guild: ${guild.name} (${guildId})`);
+        } else if ((await guild.commands.fetch()).size > 0) {
+          // Remove commands an earlier version registered in a guild we do not bridge
+          await guild.commands.set([]);
+          logger.info(`Removed slash commands from non-bridged guild: ${guild.name} (${guildId})`);
         }
+      } catch (guildError) {
+        logger.error(`Failed to update slash commands for guild ${guild.name}:`, guildError);
       }
-
-      if (successCount > 0) {
-        logger.info(`✅ Successfully registered slash commands to ${successCount} guild(s)`);
-      } else {
-        logger.warn('Failed to register commands to any guild, falling back to global');
-        await bot.discord.application.commands.set(commandData);
-        logger.info(`Registered ${slashCommands.length} slash commands globally (may take up to 1 hour to appear)`);
-      }
-    } else {
-      // No guilds available, register globally
-      await bot.discord.application.commands.set(commandData);
-      logger.info(`Registered ${slashCommands.length} slash commands globally (may take up to 1 hour to appear)`);
     }
 
+    // Earlier versions fell back to global registration; clear any leftovers.
+    const globalCommands = await application.commands.fetch();
+    if (globalCommands.size > 0) {
+      await application.commands.set([]);
+      logger.info(`Removed ${globalCommands.size} global slash command(s) left by an earlier version`);
+    }
+
+    if (registered === 0) {
+      logger.warn('No bridged guild found in cache; slash commands are not registered anywhere');
+    }
   } catch (error) {
     logger.error('Failed to register slash commands:', error);
   }
 }
 
+/**
+ * True if the interaction comes from a guild this bridge serves (see
+ * Bot.getBridgedGuildIds). Commands are only registered there, but stale registrations
+ * or crafted interactions must be refused too.
+ */
+async function isFromBridgedGuild(interaction: CommandInteraction | ButtonInteraction, bot: Bot): Promise<boolean> {
+  if (!interaction.guildId) return false;
+  return (await bot.getBridgedGuildIds()).has(interaction.guildId);
+}
+
+/**
+ * Reply with an ephemeral error, using followUp when the interaction was already
+ * acknowledged. Never throws: the interaction token may have expired.
+ */
+async function replyErrorSafely(interaction: CommandInteraction | ButtonInteraction, content: string): Promise<void> {
+  try {
+    if (interaction.replied || interaction.deferred) {
+      await interaction.followUp({ content, ephemeral: true });
+    } else {
+      await interaction.reply({ content, ephemeral: true });
+    }
+  } catch (replyError) {
+    logger.warn('Could not send error reply (interaction may have expired):', replyError);
+  }
+}
+
 // Command handler
 export async function handleSlashCommand(interaction: CommandInteraction, bot: Bot): Promise<void> {
+  if (!(await isFromBridgedGuild(interaction, bot))) {
+    logger.warn(`Refused /${interaction.commandName} from non-bridged guild ${interaction.guildId ?? '(DM)'} by ${interaction.user.tag}`);
+    await replyErrorSafely(interaction, '❌ This bot does not bridge this server.');
+    return;
+  }
+
   const command = slashCommands.find(cmd => cmd.data.name === interaction.commandName);
-  
   if (!command) {
-    await interaction.reply({ 
-      content: '❌ Unknown command.', 
-      ephemeral: true 
-    });
+    await replyErrorSafely(interaction, '❌ Unknown command.');
     return;
   }
 
   try {
     await command.execute(interaction, bot);
-    
-    // Record slash command metrics
     bot.metrics.recordCommand(true);
-    
   } catch (error) {
     logger.error(`Error executing slash command ${interaction.commandName}:`, error);
-
-    const errorMessage = '❌ There was an error executing this command.';
-
-    if (interaction.replied || interaction.deferred) {
-      await interaction.followUp({ content: errorMessage, ephemeral: true });
-    } else {
-      await interaction.reply({ content: errorMessage, ephemeral: true });
-    }
+    await replyErrorSafely(interaction, '❌ There was an error executing this command.');
   }
 }
 
 // Button interaction handler
 export async function handleButtonInteraction(interaction: ButtonInteraction, bot: Bot): Promise<void> {
   const customId = interaction.customId;
+
+  if (!(await isFromBridgedGuild(interaction, bot))) {
+    await replyErrorSafely(interaction, '❌ This bot does not bridge this server.');
+    return;
+  }
+
+  // Delete confirmations are acknowledged by the collector on their own message
+  // (see the /s3 files delete handler); answering here too would double-acknowledge.
+  if (customId.startsWith('s3_delete_')) {
+    return;
+  }
 
   // Handle S3 list pagination buttons
   if (customId.startsWith('s3_list_')) {

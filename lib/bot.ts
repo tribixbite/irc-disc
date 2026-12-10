@@ -2175,6 +2175,22 @@ class Bot {
     }
   }
 
+  /**
+   * IDs of the guilds this bridge serves: those containing a mapped Discord channel or the
+   * PM channel. Management slash commands are registered and honoured only there, so an
+   * admin of some other server the bot gets invited to cannot control the IRC connection.
+   */
+  async getBridgedGuildIds(): Promise<Set<string>> {
+    const guildIds = new Set<string>();
+    for (const ircChannel of Object.keys(this.invertedMapping as Record<string, string>)) {
+      const discordChannel = this.findDiscordChannel(ircChannel);
+      if (discordChannel?.guildId) guildIds.add(discordChannel.guildId);
+    }
+    const pmChannel = await this.findPmChannel();
+    if (pmChannel?.guildId) guildIds.add(pmChannel.guildId);
+    return guildIds;
+  }
+
   // Private Message functionality
 
   /**
