@@ -1,6 +1,14 @@
 import ircFormatting from 'irc-formatting';
 import SimpleMarkdown, { SingleASTNode } from 'simple-markdown';
 import colors from 'irc-colors';
+import type { MessageMentionOptions } from 'discord.js';
+
+/**
+ * allowedMentions for bot-generated notices (join/part/quit/nick changes, status
+ * notifications). Their text embeds IRC-controlled strings such as quit reasons, which
+ * must never ping users, roles or @everyone regardless of the bot's permissions.
+ */
+export const NO_MENTIONS: MessageMentionOptions = { parse: [] };
 
 function mdNodeToIRC(node: SingleASTNode): string {
   let { content } = node;

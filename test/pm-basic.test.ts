@@ -93,3 +93,52 @@ describe('Private Message Configuration', () => {
     expect(mockUpdatePMThreadNick).toHaveBeenCalledWith('oldnick', 'newnick');
   });
 });
+describe('PM thread routing security', () => {
+  const makeBot = () => {
+    const bot = new Bot({
+      server: 'irc.test.net',
+      nickname: 'testbot',
+      channelMapping: { '#discord': '#irc' },
+      discordToken: 'token',
+      privateMessages: { channelId: 'pm-channel-id', threadPrefix: 'PM: ' },
+    });
+    // discord.js sets client.user on login; simulate a logged-in bot user
+    bot.discord.user = { id: 'bot-user-id' } as never;
+    return bot;
+  };
+
+  it('accepts a bot-created PM thread with a valid nick', () => {
+    const bot = makeBot();
+    expect(bot.pmThreadNick({ name: 'PM: alice', ownerId: 'bot-user-id' })).toBe('alice');
+    expect(bot.pmThreadNick({ name: 'PM: [away]bob|zzz', ownerId: 'bot-user-id' })).toBe('[away]bob|zzz');
+  });
+
+  it('rejects a user-created thread even if it is named like a PM thread', () => {
+    const bot = makeBot();
+    expect(bot.pmThreadNick({ name: 'PM: NickServ', ownerId: 'some-user-id' })).toBeNull();
+  });
+
+  it('rejects channel and multi-target names', () => {
+    const bot = makeBot();
+    for (const name of ['PM: #ops', 'PM: alice,bob', 'PM: alice bob', 'PM: ', 'PM: 1abc']) {
+      expect(bot.pmThreadNick({ name, ownerId: 'bot-user-id' })).toBeNull();
+    }
+  });
+
+  it('rejects threads whose parent is not the configured PM channel', async () => {
+    const bot = makeBot();
+    vi.spyOn(bot, 'findPmChannel').mockResolvedValue({ id: 'pm-channel-id' } as never);
+    const thread = { name: 'PM: alice', ownerId: 'bot-user-id' };
+
+    await expect(bot.resolvePmThreadTarget({ ...thread, parentId: 'other-channel' } as never)).resolves.toBeNull();
+    await expect(bot.resolvePmThreadTarget({ ...thread, parentId: 'pm-channel-id' } as never)).resolves.toBe('alice');
+  });
+
+  it('rejects all threads when private messages are not configured', async () => {
+    const bot = makeBot();
+    vi.spyOn(bot, 'findPmChannel').mockResolvedValue(null);
+    await expect(
+      bot.resolvePmThreadTarget({ name: 'PM: alice', ownerId: 'bot-user-id', parentId: 'x' } as never)
+    ).resolves.toBeNull();
+  });
+});

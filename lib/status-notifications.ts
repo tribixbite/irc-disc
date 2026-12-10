@@ -1,5 +1,6 @@
 import { TextChannel, Guild } from 'discord.js';
 import { logger } from './logger';
+import { NO_MENTIONS } from './formatting';
 
 export interface StatusNotificationConfig {
   enabled: boolean;
@@ -285,7 +286,7 @@ export class StatusNotificationManager {
     if (!this.config.useDedicatedChannels) {
       // Send to fallback channel if not using dedicated channels
       try {
-        await fallbackChannel.send(message);
+        await fallbackChannel.send({ content: message, allowedMentions: NO_MENTIONS });
         logger.debug(`Sent status notification to fallback channel: ${message}`);
         return true;
       } catch (error) {
@@ -299,7 +300,7 @@ export class StatusNotificationManager {
 
     if (targetChannel) {
       try {
-        await targetChannel.send(message);
+        await targetChannel.send({ content: message, allowedMentions: NO_MENTIONS });
         logger.debug(`Sent status notification to ${channelType} channel: ${message}`);
         return true;
       } catch (error) {
@@ -308,7 +309,7 @@ export class StatusNotificationManager {
         // Fall back to main channel if configured
         if (this.config.fallbackToMainChannel) {
           try {
-            await fallbackChannel.send(message);
+            await fallbackChannel.send({ content: message, allowedMentions: NO_MENTIONS });
             logger.debug(`Sent status notification to fallback channel after error: ${message}`);
             return true;
           } catch (fallbackError) {
@@ -321,7 +322,7 @@ export class StatusNotificationManager {
       // No dedicated channel found
       if (this.config.fallbackToMainChannel) {
         try {
-          await fallbackChannel.send(message);
+          await fallbackChannel.send({ content: message, allowedMentions: NO_MENTIONS });
           logger.debug(`Sent status notification to fallback channel (no dedicated): ${message}`);
           return true;
         } catch (error) {

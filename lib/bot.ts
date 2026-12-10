@@ -33,7 +33,7 @@ interface DiscordClientWithInstanceId extends discord.Client {
 import { LRUCache } from 'lru-cache';
 import { logger } from './logger';
 import { validateChannelMapping } from './validators';
-import { formatFromDiscordToIRC, formatFromIRCToDiscord } from './formatting';
+import { formatFromDiscordToIRC, formatFromIRCToDiscord, NO_MENTIONS } from './formatting';
 // Use runtime-conditional persistence (Bun.Database for Bun, sqlite3 for Node)
 import { PersistenceService } from './persistence-wrapper';
 import { registerSlashCommands, handleSlashCommand, handleButtonInteraction } from './slash-commands';
@@ -65,6 +65,17 @@ function describeIrcError(error: unknown): string {
     return `${rawCommand ?? '?'} ${command ?? ''}: ${(args ?? []).join(' ')}`.trim();
   }
   return String(error);
+}
+
+/**
+ * RFC 2812 nickname syntax (letter or special first, then letters, digits, specials, '-'),
+ * with a generous length cap since most networks allow far more than the RFC's 9.
+ */
+const IRC_NICK_PATTERN = /^[A-Za-z[\]\\`_^{|}][A-Za-z0-9[\]\\`_^{|}-]{0,63}$/;
+
+/** True if `nick` is a single syntactically valid IRC nickname (not a channel or list). */
+export function isValidIrcNick(nick: string): boolean {
+  return IRC_NICK_PATTERN.test(nick);
 }
 
 /** Discord API error code for "Unknown Channel" (channel or thread was deleted). */
@@ -1969,7 +1980,8 @@ class Bot {
       '->',
       `#${discordChannel.name}`,
     );
-    await discordChannel.send(text);
+    // Notices embed IRC-controlled text (quit/part reasons, nicks): never let them ping.
+    await discordChannel.send({ content: text, allowedMentions: NO_MENTIONS });
   }
 
   // IRC Command execution
@@ -2165,6 +2177,37 @@ class Bot {
 
   // Private Message functionality
 
+  /**
+   * Resolve the IRC nick a Discord thread bridges to, or null if the thread is not a
+   * legitimate PM bridge thread. Requirements:
+   *  - private messages are configured and the thread's parent is the PM channel;
+   *  - the bot created the thread (inbound IRC PM or the admin /pm command);
+   *  - the name is `<pmThreadPrefix><nick>` with a syntactically valid IRC nick, so a
+   *    channel ("#chan") or multi-target ("a,b") can never be addressed.
+   */
+  async resolvePmThreadTarget(thread: ThreadChannel): Promise<string | null> {
+    const pmChannel = await this.findPmChannel();
+    if (!pmChannel || thread.parentId !== pmChannel.id) return null;
+    return this.pmThreadNick(thread);
+  }
+
+  /**
+   * The IRC nick encoded in a bot-owned PM thread's name, or null when the thread was not
+   * created by the bot, lacks the PM prefix, or does not name a valid IRC nick. Used both
+   * for outgoing routing and when rebuilding nick→thread mappings from Discord, so a
+   * user-created "PM: someone" thread can neither send as the bot nor capture inbound PMs.
+   * Callers are responsible for checking the thread's parent channel.
+   */
+  pmThreadNick(thread: Pick<ThreadChannel, 'name' | 'ownerId'>): string | null {
+    if (!thread.name.startsWith(this.pmThreadPrefix)) return null;
+
+    const botUserId = this.discord.user?.id;
+    if (!botUserId || thread.ownerId !== botUserId) return null;
+
+    const ircNick = thread.name.substring(this.pmThreadPrefix.length);
+    return isValidIrcNick(ircNick) ? ircNick : null;
+  }
+
   sanitizeNickname(nickname: string): string {
     // Remove/replace characters that could break Discord thread names
     return nickname.replace(/[<>@#&!]/g, '_').substring(0, 80);
@@ -2217,8 +2260,8 @@ class Bot {
       // Fetch active threads
       const activeThreads = await pmChannel.threads.fetchActive();
       for (const [, thread] of activeThreads.threads) {
-        if (thread.name.startsWith(this.pmThreadPrefix)) {
-          const ircNick = thread.name.substring(this.pmThreadPrefix.length);
+        const ircNick = this.pmThreadNick(thread);
+        if (ircNick) {
           const nickLower = ircNick.toLowerCase();
 
           // Only add if not already in cache (don't overwrite more recent data)
@@ -2243,8 +2286,8 @@ class Bot {
         });
 
         for (const [, thread] of archivedThreads.threads) {
-          if (thread.name.startsWith(this.pmThreadPrefix)) {
-            const ircNick = thread.name.substring(this.pmThreadPrefix.length);
+          const ircNick = this.pmThreadNick(thread);
+          if (ircNick) {
             const nickLower = ircNick.toLowerCase();
 
             if (!this.pmThreads.has(nickLower)) {
@@ -2284,8 +2327,8 @@ class Bot {
       // Fetch active threads
       const activeThreads = await pmChannel.threads.fetchActive();
       for (const [, thread] of activeThreads.threads) {
-        if (thread.name.startsWith(this.pmThreadPrefix)) {
-          const ircNick = thread.name.substring(this.pmThreadPrefix.length);
+        const ircNick = this.pmThreadNick(thread);
+        if (ircNick) {
           // Get last message timestamp or thread creation time
           const lastActivity = thread.lastMessage?.createdAt || thread.createdAt || new Date(0);
           threads.push({
@@ -2300,8 +2343,8 @@ class Bot {
       // Fetch archived threads (first page only for performance)
       const archivedThreads = await pmChannel.threads.fetchArchived({ limit: 100 });
       for (const [, thread] of archivedThreads.threads) {
-        if (thread.name.startsWith(this.pmThreadPrefix)) {
-          const ircNick = thread.name.substring(this.pmThreadPrefix.length);
+        const ircNick = this.pmThreadNick(thread);
+        if (ircNick) {
           const lastActivity = thread.lastMessage?.createdAt || thread.createdAt || new Date(0);
           threads.push({
             ircNick,
@@ -2484,17 +2527,26 @@ class Bot {
     if (!message.channel.isThread()) return false;
     
     const thread = message.channel;
-    const threadName = thread.name;
-    
-    // Check if this is a PM thread
-    if (!threadName.startsWith(this.pmThreadPrefix)) return false;
-    
-    // Extract IRC nickname from thread name
-    const ircNick = threadName.substring(this.pmThreadPrefix.length);
-    if (!ircNick) return false;
 
     // Don't send bot's own messages
     if (message.author.id === this.discord.user?.id) return true;
+
+    // The thread name alone is attacker-controlled: anyone allowed to create threads could
+    // name one "PM: NickServ" and talk to services as the bot. Only bridge threads the bot
+    // itself created under the configured PM channel, addressed to a single valid nick.
+    const ircNick = await this.resolvePmThreadTarget(thread);
+    if (!ircNick) {
+      logger.debug(`Ignoring message in non-bridge thread "${thread.name}" (${thread.id})`);
+      return false;
+    }
+
+    if (!this.isIRCConnected()) {
+      logger.warn(`IRC not connected; Discord PM to ${ircNick} not sent`);
+      await message.reply('⚠️ IRC is not connected; this message was not delivered.').catch((error) => {
+        logger.warn('Failed to notify Discord user about undelivered PM:', error);
+      });
+      return true;
+    }
     
     // Check if user is ignored
     if (this.ignoredDiscordUser(message.author)) {
@@ -2581,7 +2633,10 @@ class Bot {
           await thread.setName(newThreadName);
           
           // Send notification message
-          await thread.send(`🔄 IRC user changed nickname: \`${oldNick}\` → \`${newNick}\``);
+          await thread.send({
+            content: `🔄 IRC user changed nickname: \`${oldNick}\` → \`${newNick}\``,
+            allowedMentions: NO_MENTIONS,
+          });
           
           logger.debug(`Updated PM thread name for nick change: ${oldNick} -> ${newNick}`);
         }

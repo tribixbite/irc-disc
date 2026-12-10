@@ -141,7 +141,8 @@ describe('Bot', async () => {
 
   it('should send special messages to discord', async () => {
     await bot.sendExactToDiscord('#irc', 'message');
-    expect(sendStub).toHaveBeenCalledWith('message');
+    // Notices are sent with mentions disabled (IRC-controlled text must never ping)
+    expect(sendStub).toHaveBeenCalledWith({ content: 'message', allowedMentions: { parse: [] } });
     expect(logger.debug).toHaveBeenCalledWith(
       'Sending special message to Discord',
       'message',
