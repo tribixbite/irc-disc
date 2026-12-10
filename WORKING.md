@@ -20,25 +20,17 @@ history of this file (`git log -p WORKING.md`).
 - [x] Hermetic tests: env credentials stripped, in-memory DB (`IRC_DISC_DB_PATH`).
 - [x] `/irc-dms` admin-gated. PM thread mapping only dropped on Unknown Channel.
 - [x] Lint clean.
+- [x] C1: IRC error replies no longer treated as disconnects (`0c6ae77`).
+- [x] C2: PM routing only via bot-owned threads under the PM channel, valid nick;
+      notices sent with no mentions (`2657424`). Chat relay mention behaviour reviewed and
+      left as upstream (pings gated by the bot's Discord permissions / role mentionability).
+- [x] Slash commands only in bridged guilds; S3 delete-confirm double-ack (`04e9f90`).
+- [x] S3 credential key moved out of the DB to `<db>.key` with migration (`042ea64`).
+- [x] Config keys reach the bot; IRC option builder; metrics loopback/token (`45663db`).
 
 ## Open — prioritised
 
-### P0 security
-- [ ] **C2 PM thread spoofing** (`bot.ts` messageCreate): any thread named `PM: x` in any
-      channel PRIVMSGs `x` as the bot (e.g. `PM: NickServ`). Require parent == PM channel,
-      PMs configured, resolve nick from stored thread→nick mapping, validate nick.
-- [ ] **Mention injection from IRC**: no `allowedMentions` on client; webhook allows roles.
-      Client-level `allowedMentions: { parse: ['users'] }`, drop roles/everyone on webhook.
-- [ ] **Guild allowlist for slash commands**: any guild the bot is invited to gets admin
-      control of the shared IRC identity. Only register/execute in guilds that own a
-      mapped channel. Shared requireAdmin/defer/error wrapper.
-- [ ] **S3 encryption key** stored plaintext in same DB; `/s3 config set encryption_key`
-      rotates the global key and bricks other guilds' configs. Key from env/key file only.
-- [ ] Metrics server binds 0.0.0.0, no auth, CORS *, leaks user IDs/nicks; unbounded maps.
-
 ### P1 IRC lifecycle
-- [ ] **C1** irc-upd emits `'error'` for any error numeric (401/404/482) → treated as a
-      disconnect → healthy connection torn down. Only `netError`/`abort`/`close` disconnect.
 - [ ] GHOST loop: `ghostAttempted` reset on `registered`; failed GHOST repeats IDENTIFY
       every few seconds. Once per connection, opt-in, IDENTIFY only on success.
 - [ ] No retry if IRC never registers at startup (health interval starts on first
@@ -57,23 +49,18 @@ history of this file (`git log -p WORKING.md`).
       the client.
 - [ ] PM thread creation not serialised per nick (duplicate threads on multi-line first PM).
 
-### P1 config
-- [ ] Zod schema strips keys the bot reads (`rateLimitConfig`, `metricsPort`, `mentions`,
-      `pmThreadCacheSize`); top-level `password`/`sasl`/`port`/`secure` validated but never
-      used (so `IRC_PASSWORD`/`IRC_SASL_*` env overrides do nothing); `userName` clobbered.
-
 ### P2 persistence / S3
 - [ ] Node vs Bun backends diverge: metrics table name, Set vs array returns, key casing,
       error semantics, schema defaults. Shared interface + schema.
-- [ ] Metrics loaded before DB initialised (never restored).
-- [ ] S3: delete-confirm buttons double-acknowledged; per-invocation uploader/limiter (timer
+- [ ] Metrics loaded before DB initialised (never restored). Unbounded unique-user sets /
+      per-user maps (attacker-chosen IRC nicks).
+- [ ] S3: per-invocation uploader/limiter (timer
       leak, no limiting); no size cap on bridged attachments; no `response.ok` check;
       hardcoded `public-read` ACL; test object left in bucket; pagination customId parsing;
       keyPrefix applied twice; endpoint SSRF.
 
 ### P2 build / release
-- [ ] tsconfig: tests emitted into dist, `../package.json` import forces rootDir, no
-      declarations, `allowJs`, dead exclude. Split build config.
+- [ ] tsconfig: tests emitted into dist, no declarations, `allowJs`, dead exclude. Split build config.
 - [ ] package: `files` allowlist (tarball ships Dockerfile, docs site, .mcp.json…), `types`,
       `engines`; remove `bun` optional dep (183 MB), `@types/lru-cache`, unused
       `@discordjs/builders`.
