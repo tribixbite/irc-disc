@@ -487,6 +487,9 @@ class Bot {
     // Resolve the S3 credential encryption key (env > key file > migrated legacy DB copy)
     await this.s3KeyStore.load(this.persistence);
 
+    // Restore persisted metric counters now that the database is open
+    await this.metrics.load();
+
     // Load existing data from persistence
     const persistedPMThreads = await this.persistence.getAllPMThreads();
 

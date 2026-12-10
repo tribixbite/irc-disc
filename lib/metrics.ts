@@ -85,9 +85,9 @@ export class MetricsCollector {
       this.cleanupSlidingWindows();
     }, 60 * 60 * 1000);
 
-    // Load existing metrics on startup (async, fire and forget)
-    void this.loadMetrics();
-    
+    // Persisted counters are restored by load(), which the bot calls once the database is
+    // open (the constructor runs before persistence.initialize()).
+
     logger.info('Metrics collector initialized');
   }
   
@@ -540,9 +540,10 @@ discord_irc_last_activity_seconds ${this.getTimeSinceIRCActivity() / 1000}
     }
   }
   
-  private async loadMetrics(): Promise<void> {
+  /** Restore persisted counters. Call after the persistence layer has been initialised. */
+  async load(): Promise<void> {
     if (!this.persistence) return;
-    
+
     try {
       // Load key metrics from persistence
       const totalMessages = await this.persistence.getMetric('total_messages');
@@ -567,7 +568,7 @@ discord_irc_last_activity_seconds ${this.getTimeSinceIRCActivity() / 1000}
       
       logger.info('Metrics loaded from persistence');
     } catch (error) {
-      logger.debug('Failed to load metrics from persistence (this is normal in test environment):', error);
+      logger.warn('Failed to load metrics from persistence:', error);
     }
   }
   

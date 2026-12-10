@@ -167,10 +167,11 @@ export class PersistenceService {
         sender_nickname TEXT NOT NULL,
         timestamp INTEGER NOT NULL
       )`,
-      `CREATE TABLE IF NOT EXISTS metrics (
+      // Same table name and shape as the node backend, so one database works under both
+      `CREATE TABLE IF NOT EXISTS bot_metrics (
         key TEXT PRIMARY KEY,
         value TEXT NOT NULL,
-        updated_at INTEGER NOT NULL
+        updated_at INTEGER DEFAULT (strftime('%s', 'now'))
       )`,
       `CREATE TABLE IF NOT EXISTS guild_s3_configs (
         guild_id TEXT PRIMARY KEY,
@@ -198,6 +199,7 @@ export class PersistenceService {
 
     // Migration: Add new S3 columns if they don't exist (v1.2.6)
     this.migrateS3Columns();
+    this.migrateLegacyMetricsTable();
   }
 
   /**
@@ -291,24 +293,39 @@ export class PersistenceService {
     });
   }
 
+  // Same return types and error semantics as the node backend: Sets, and an unreadable
+  // row is skipped (logged) rather than aborting startup.
   // eslint-disable-next-line @typescript-eslint/require-await
-  async getChannelUsers(channel: string): Promise<string[] | null> {
-    const row = this.db.query<{ users: string }, [string]>(
-      'SELECT users FROM channel_users WHERE channel = ?'
-    ).get(channel.toLowerCase());
-
-    return row ? JSON.parse(row.users) : null;
+  async getChannelUsers(channel: string): Promise<Set<string>> {
+    try {
+      const row = this.db.query<{ users: string }, [string]>(
+        'SELECT users FROM channel_users WHERE channel = ?'
+      ).get(channel.toLowerCase());
+      return row ? new Set(JSON.parse(row.users) as string[]) : new Set();
+    } catch (error) {
+      logger.error(`Failed to read channel users for ${channel}:`, error);
+      return new Set();
+    }
   }
 
   // eslint-disable-next-line @typescript-eslint/require-await
-  async getAllChannelUsers(): Promise<Record<string, string[]>> {
-    const rows = this.db.query<{ channel: string; users: string }, []>(
-      'SELECT channel, users FROM channel_users'
-    ).all();
-
-    const result: Record<string, string[]> = {};
+  async getAllChannelUsers(): Promise<Record<string, Set<string>>> {
+    const result: Record<string, Set<string>> = {};
+    let rows: Array<{ channel: string; users: string }>;
+    try {
+      rows = this.db.query<{ channel: string; users: string }, []>(
+        'SELECT channel, users FROM channel_users'
+      ).all();
+    } catch (error) {
+      logger.error('Failed to read channel users:', error);
+      return result;
+    }
     for (const row of rows) {
-      result[row.channel] = JSON.parse(row.users);
+      try {
+        result[row.channel] = new Set(JSON.parse(row.users) as string[]);
+      } catch (error) {
+        logger.warn(`Skipping unreadable channel users row for ${row.channel}:`, error);
+      }
     }
     return result;
   }
@@ -357,12 +374,27 @@ export class PersistenceService {
     });
   }
 
+  /**
+   * Versions <= 1.3.9 of this backend stored metrics in a `metrics` table while the node
+   * backend used `bot_metrics`, so switching runtimes lost metrics, message-sync history and
+   * the legacy S3 key. Fold the old table into bot_metrics (existing keys win) and drop it.
+   */
+  private migrateLegacyMetricsTable(): void {
+    const legacy = this.db.query<{ name: string }, []>(
+      "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'metrics'"
+    ).get();
+    if (!legacy) return;
+    this.db.run('INSERT OR IGNORE INTO bot_metrics (key, value, updated_at) SELECT key, value, updated_at FROM metrics');
+    this.db.run('DROP TABLE metrics');
+    logger.info('Migrated legacy bun `metrics` table into `bot_metrics`');
+  }
+
   // Metrics Storage
   async saveMetric(key: string, value: string): Promise<void> {
     return this.writeWithRetry(() => {
       this.db.run(
-        'INSERT OR REPLACE INTO metrics (key, value, updated_at) VALUES (?, ?, ?)',
-        [key, value, Date.now()]
+        'INSERT OR REPLACE INTO bot_metrics (key, value, updated_at) VALUES (?, ?, ?)',
+        [key, value, Math.floor(Date.now() / 1000)]
       );
     });
   }
@@ -370,7 +402,7 @@ export class PersistenceService {
   // eslint-disable-next-line @typescript-eslint/require-await
   async getMetric(key: string): Promise<string | null> {
     const row = this.db.query<{ value: string }, [string]>(
-      'SELECT value FROM metrics WHERE key = ?'
+      'SELECT value FROM bot_metrics WHERE key = ?'
     ).get(key);
 
     return row ? row.value : null;
@@ -378,7 +410,7 @@ export class PersistenceService {
 
   async deleteMetric(key: string): Promise<void> {
     return this.writeWithRetry(() => {
-      this.db.run('DELETE FROM metrics WHERE key = ?', [key]);
+      this.db.run('DELETE FROM bot_metrics WHERE key = ?', [key]);
     });
   }
 
@@ -398,7 +430,7 @@ export class PersistenceService {
   // eslint-disable-next-line @typescript-eslint/require-await
   async getAllMetrics(): Promise<Record<string, string>> {
     const rows = this.db.query<{ key: string; value: string }, []>(
-      'SELECT key, value FROM metrics'
+      'SELECT key, value FROM bot_metrics'
     ).all();
 
     const result: Record<string, string> = {};
