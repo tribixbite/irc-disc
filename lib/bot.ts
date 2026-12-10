@@ -58,6 +58,9 @@ const DEFAULT_METRICS_HOST = '127.0.0.1';
 /** Minimum gap between protocol-traffic health reports to the recovery manager. */
 const ALIVE_REPORT_INTERVAL_MS = 15_000;
 
+/** Upper bound on archived-thread pages fetched when rebuilding PM mappings (100 each). */
+const MAX_ARCHIVED_THREAD_PAGES = 50;
+
 /** Delay before rejoining a bridged channel the bot was kicked from. */
 const KICK_REJOIN_DELAY_MS = 10_000;
 
@@ -237,6 +240,8 @@ class Bot {
   private ircUserCleanupInterval?: NodeJS.Timeout;
   /** Set by disconnect() so a deliberate shutdown is not treated as a failure. */
   private shuttingDown: boolean = false;
+  /** In-flight findOrCreatePmThread calls, keyed by lower-cased nick (see that method). */
+  private pmThreadLocks = new Map<string, Promise<ThreadChannel | null>>();
   /** Last time protocol traffic was reported to the recovery manager, per service. */
   private lastAliveReport: Record<'discord' | 'irc', number> = { discord: 0, irc: 0 };
 
@@ -2371,11 +2376,14 @@ class Bot {
         }
       }
 
-      // Fetch archived threads (paginated)
+      // Fetch archived threads (paginated, newest first). Bounded: a page can be empty while
+      // the API still reports more (threads of other parents are filtered out), and then
+      // `before` would never advance.
       let hasMore = true;
       let before: string | undefined;
+      let pages = 0;
 
-      while (hasMore) {
+      while (hasMore && pages++ < MAX_ARCHIVED_THREAD_PAGES) {
         const archivedThreads = await pmChannel.threads.fetchArchived({
           limit: 100,
           before
@@ -2395,12 +2403,10 @@ class Bot {
           }
         }
 
-        hasMore = archivedThreads.hasMore ?? false;
-        if (hasMore && archivedThreads.threads.size > 0) {
-          // Get the oldest thread ID for pagination
-          const lastThread = archivedThreads.threads.last();
-          before = lastThread?.id;
-        }
+        // Continue from the oldest thread on this page
+        const oldest = archivedThreads.threads.last();
+        hasMore = (archivedThreads.hasMore ?? false) && oldest !== undefined && oldest.id !== before;
+        before = oldest?.id;
       }
 
       logger.info(`✅ PM thread reconstruction complete: ${reconstructedCount} threads recovered from Discord`);
@@ -2461,7 +2467,27 @@ class Bot {
     }
   }
 
+  /**
+   * Find the PM thread for an IRC nick, creating it if needed. Calls for the same nick are
+   * serialised: the first PM from a new contact often arrives as several lines at once, and
+   * concurrent lookups would each create their own thread.
+   */
   async findOrCreatePmThread(ircNick: string): Promise<ThreadChannel | null> {
+    const key = ircNick.toLowerCase();
+    const previous = this.pmThreadLocks.get(key) ?? Promise.resolve();
+    const current = previous
+      .catch(() => undefined) // a failed predecessor must not block this lookup
+      .then(async () => this.findOrCreatePmThreadUnlocked(ircNick));
+    this.pmThreadLocks.set(key, current);
+    try {
+      return await current;
+    } finally {
+      // Drop the entry once nothing newer is queued behind this call
+      if (this.pmThreadLocks.get(key) === current) this.pmThreadLocks.delete(key);
+    }
+  }
+
+  private async findOrCreatePmThreadUnlocked(ircNick: string): Promise<ThreadChannel | null> {
     const sanitizedNick = this.sanitizeNickname(ircNick);
     const threadName = `${this.pmThreadPrefix}${sanitizedNick}`;
 

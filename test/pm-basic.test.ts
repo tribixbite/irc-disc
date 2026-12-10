@@ -142,3 +142,30 @@ describe('PM thread routing security', () => {
     ).resolves.toBeNull();
   });
 });
+
+describe('PM thread creation', () => {
+  it('serialises concurrent lookups for the same nick', async () => {
+    const bot = new Bot({
+      server: 'irc.test.net',
+      nickname: 'testbot',
+      channelMapping: { '#discord': '#irc' },
+      discordToken: 'token',
+    });
+    let active = 0;
+    let maxActive = 0;
+    const unlocked = vi
+      .spyOn(bot as unknown as { findOrCreatePmThreadUnlocked: () => Promise<null> }, 'findOrCreatePmThreadUnlocked')
+      .mockImplementation(async () => {
+        active++;
+        maxActive = Math.max(maxActive, active);
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        active--;
+        return null;
+      });
+
+    await Promise.all([bot.findOrCreatePmThread('Alice'), bot.findOrCreatePmThread('alice'), bot.findOrCreatePmThread('ALICE')]);
+
+    expect(unlocked).toHaveBeenCalledTimes(3);
+    expect(maxActive).toBe(1);
+  });
+});
