@@ -32,6 +32,8 @@ export class S3RateLimiter {
     this.config = config;
     // Clean up old buckets every 30 minutes
     this.cleanupInterval = setInterval(() => this.cleanup(), 30 * 60 * 1000);
+    // Housekeeping only: must not keep the process alive
+    this.cleanupInterval.unref?.();
   }
 
   /**

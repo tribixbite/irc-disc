@@ -25,6 +25,12 @@ export interface S3Config {
   keyPrefix?: string;         // Optional prefix for all uploaded keys
   signedUrlExpiry?: number;   // Signed URL expiry in seconds (default: 3600)
   rateLimitConfig?: S3RateLimitConfig; // Rate limiting configuration
+  /**
+   * Limiter applied by uploadFile. Omit for a private limiter built from rateLimitConfig;
+   * pass a shared instance, or null when the caller enforces limits itself (slash
+   * commands do, and create an uploader per call).
+   */
+  rateLimiter?: S3RateLimiter | null;
 }
 
 export interface UploadResult {
@@ -58,7 +64,9 @@ export interface ObjectMetadata {
 export class S3Uploader {
   private client: S3Client;
   private config: S3Config;
-  private rateLimiter: S3RateLimiter;
+  private rateLimiter: S3RateLimiter | null;
+  /** Cleared after the bucket rejects ACLs (Object Ownership "bucket owner enforced"). */
+  private aclSupported = true;
 
   constructor(config: S3Config) {
     this.config = {
@@ -78,15 +86,39 @@ export class S3Uploader {
     });
 
     // Initialize Rate Limiter
-    this.rateLimiter = this.config.rateLimitConfig 
-      ? new S3RateLimiter(this.config.rateLimitConfig)
-      : createDefaultS3RateLimiter();
+    if (this.config.rateLimiter !== undefined) {
+      this.rateLimiter = this.config.rateLimiter;
+    } else {
+      this.rateLimiter = this.config.rateLimitConfig
+        ? new S3RateLimiter(this.config.rateLimitConfig)
+        : createDefaultS3RateLimiter();
+    }
 
     logger.info('S3 uploader initialized', { 
       region: this.config.region, 
       bucket: this.config.bucket,
       endpoint: this.config.endpoint 
     });
+  }
+
+  /**
+   * PutObject with a public-read ACL. Buckets created with ACLs disabled (the AWS default
+   * since 2023) reject any ACL; those are expected to grant public read via bucket policy,
+   * so retry without the ACL and skip it from then on.
+   */
+  private async putPublicObject(params: Omit<PutObjectCommandInput, 'ACL'>): Promise<void> {
+    if (this.aclSupported) {
+      try {
+        await this.client.send(new PutObjectCommand({ ...params, ACL: 'public-read' }));
+        return;
+      } catch (error) {
+        const name = (error as { name?: string }).name;
+        if (name !== 'AccessControlListNotSupported') throw error;
+        this.aclSupported = false;
+        logger.info('Bucket does not support ACLs; uploading without public-read ACL (use a bucket policy for public access)');
+      }
+    }
+    await this.client.send(new PutObjectCommand(params));
   }
 
   /**
@@ -101,8 +133,8 @@ export class S3Uploader {
   ): Promise<UploadResult> {
     try {
       // Check rate limit
-      const limitCheck = this.rateLimiter.checkLimit(userId);
-      if (!limitCheck.allowed) {
+      const limitCheck = this.rateLimiter?.checkLimit(userId);
+      if (limitCheck && !limitCheck.allowed) {
         const retrySeconds = limitCheck.retryAfter || 60;
         throw new Error(`Rate limit exceeded. Try again in ${retrySeconds} seconds.`);
       }
@@ -116,17 +148,12 @@ export class S3Uploader {
         contentType = this.getContentType(filename);
       }
 
-      const uploadParams: PutObjectCommandInput = {
+      await this.putPublicObject({
         Bucket: this.config.bucket,
         Key: key,
         Body: buffer,
         ContentType: contentType,
-        // Make the object publicly readable
-        ACL: 'public-read'
-      };
-
-      const command = new PutObjectCommand(uploadParams);
-      const _result = await this.client.send(command);
+      });
 
       // Generate public URL
       const url = this.generatePublicUrl(key);
@@ -267,15 +294,14 @@ export class S3Uploader {
         ? `${this.config.keyPrefix}/test_${Date.now()}.txt`
         : `test_${Date.now()}.txt`;
 
-      const command = new PutObjectCommand({
+      await this.putPublicObject({
         Bucket: this.config.bucket,
         Key: testKey,
         Body: testBuffer,
         ContentType: 'text/plain',
-        ACL: 'public-read'
       });
-
-      await this.client.send(command);
+      // Don't leave a public probe object behind on every start / config change
+      await this.client.send(new DeleteObjectCommand({ Bucket: this.config.bucket, Key: testKey }));
       logger.info('S3 connection test successful', { testKey });
 
       return { success: true };

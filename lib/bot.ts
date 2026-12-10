@@ -61,6 +61,9 @@ const ALIVE_REPORT_INTERVAL_MS = 15_000;
 /** Upper bound on archived-thread pages fetched when rebuilding PM mappings (100 each). */
 const MAX_ARCHIVED_THREAD_PAGES = 50;
 
+/** Largest bridged attachment re-hosted on S3 (it is buffered in memory first). */
+const MAX_BRIDGED_S3_UPLOAD_BYTES = 25 * 1024 * 1024;
+
 /** Delay before rejoining a bridged channel the bot was kicked from. */
 const KICK_REJOIN_DELAY_MS = 10_000;
 
@@ -2834,6 +2837,13 @@ class Bot {
       // Check if file type is supported
       if (!this.s3Uploader.isSupportedFileType(attachment.name || 'unknown')) {
         logger.debug('Unsupported file type for S3 upload:', attachment.name);
+        return null;
+      }
+
+      // The whole file is buffered in memory before upload; larger files keep their
+      // Discord CDN URL instead
+      if (attachment.size > MAX_BRIDGED_S3_UPLOAD_BYTES) {
+        logger.debug(`Attachment ${attachment.name} (${attachment.size} bytes) exceeds the S3 bridge limit; using Discord URL`);
         return null;
       }
 

@@ -27,6 +27,18 @@ export interface SlashCommand {
   execute: (interaction: CommandInteraction, bot: Bot) => Promise<void>;
 }
 
+/**
+ * Download a Discord attachment. Throws on a non-2xx response so an error page is never
+ * uploaded to S3 as if it were the file.
+ */
+async function downloadAttachment(url: string): Promise<Buffer> {
+  const response = await fetch(url);
+  if (!response.ok) {
+    throw new Error(`Failed to download attachment: HTTP ${response.status}`);
+  }
+  return Buffer.from(await response.arrayBuffer());
+}
+
 // Admin permission check
 function hasAdminPermission(interaction: CommandInteraction): boolean {
   if (!interaction.member || !interaction.guild) return false;
@@ -1169,7 +1181,7 @@ async function handleS3ConfigCommands(interaction: CommandInteraction, bot: Bot,
         if (!bot.persistence) throw new Error('Database not available');
         await bot.persistence.saveS3Config(s3Config);
 
-        const testUploader = new S3Uploader({ region, bucket, accessKeyId, secretAccessKey, endpoint, keyPrefix, forcePathStyle: s3Config.forcePathStyle });
+        const testUploader = new S3Uploader({ rateLimiter: null,  region, bucket, accessKeyId, secretAccessKey, endpoint, keyPrefix, forcePathStyle: s3Config.forcePathStyle });
         const testResult = await testUploader.testConnection();
 
         // Build response message
@@ -1220,7 +1232,7 @@ async function handleS3ConfigCommands(interaction: CommandInteraction, bot: Bot,
       const config = await bot.persistence.getS3Config(guildId);
       if (!config) { await interaction.editReply({ content: '❌ Use `/s3 config set` first.' }); return; }
 
-      const uploader = new S3Uploader({ region: config.region, bucket: config.bucket, accessKeyId: config.accessKeyId, secretAccessKey: config.secretAccessKey, endpoint: config.endpoint, keyPrefix: config.keyPrefix, forcePathStyle: config.forcePathStyle });
+      const uploader = new S3Uploader({ rateLimiter: null,  region: config.region, bucket: config.bucket, accessKeyId: config.accessKeyId, secretAccessKey: config.secretAccessKey, endpoint: config.endpoint, keyPrefix: config.keyPrefix, forcePathStyle: config.forcePathStyle });
       const result = await uploader.testConnection();
       await interaction.editReply({ content: result.success ? '✅ **Test Successful**' : `❌ **Test Failed**\n\n${result.error}` });
       break;
@@ -1243,7 +1255,7 @@ async function handleS3FilesCommands(interaction: CommandInteraction, bot: Bot, 
   const config = await bot.persistence.getS3Config(guildId);
   if (!config) { await interaction.reply({ content: '❌ **Not Configured**\n\nUse `/s3 config set` first.', ephemeral: true }); return; }
 
-  const uploader = new S3Uploader({ region: config.region, bucket: config.bucket, accessKeyId: config.accessKeyId, secretAccessKey: config.secretAccessKey, endpoint: config.endpoint, keyPrefix: config.keyPrefix, publicUrlBase: config.publicUrlBase, forcePathStyle: config.forcePathStyle });
+  const uploader = new S3Uploader({ rateLimiter: null,  region: config.region, bucket: config.bucket, accessKeyId: config.accessKeyId, secretAccessKey: config.secretAccessKey, endpoint: config.endpoint, keyPrefix: config.keyPrefix, publicUrlBase: config.publicUrlBase, forcePathStyle: config.forcePathStyle });
 
   switch (subcommand) {
     case 'upload': {
@@ -1268,8 +1280,7 @@ async function handleS3FilesCommands(interaction: CommandInteraction, bot: Bot, 
       }
 
       try {
-        const response = await fetch(attachment.url);
-        const buffer = Buffer.from(await response.arrayBuffer());
+        const buffer = await downloadAttachment(attachment.url);
         const filename = customName || attachment.name || 'file';
         const customFilename = folder ? `${folder}/${filename}` : filename;
 
@@ -1593,7 +1604,7 @@ async function handleS3ShareCommand(interaction: CommandInteraction, bot: Bot): 
 
   try {
     // Upload to S3
-    const uploader = new S3Uploader({
+    const uploader = new S3Uploader({ rateLimiter: null, 
       region: config.region,
       bucket: config.bucket,
       accessKeyId: config.accessKeyId,
@@ -1604,8 +1615,7 @@ async function handleS3ShareCommand(interaction: CommandInteraction, bot: Bot): 
       forcePathStyle: config.forcePathStyle
     });
 
-    const response = await fetch(attachment.url);
-    const buffer = Buffer.from(await response.arrayBuffer());
+    const buffer = await downloadAttachment(attachment.url);
     const filename = customName || attachment.name || 'file';
     const customFilename = folder ? `${folder}/${filename}` : filename;
 
@@ -3697,7 +3707,7 @@ async function handleS3ListPagination(interaction: ButtonInteraction, bot: Bot):
     }
 
     // Create uploader and fetch next page
-    const uploader = new S3Uploader({
+    const uploader = new S3Uploader({ rateLimiter: null, 
       region: config.region,
       bucket: config.bucket,
       accessKeyId: config.accessKeyId,
