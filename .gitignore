@@ -52,3 +52,6 @@ lib/**/*.js
 
 # Local MCP tooling config
 .mcp.json
+
+# S3 credential encryption key files (see lib/s3-key-store.ts)
+*.db.key

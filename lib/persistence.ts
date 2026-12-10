@@ -4,6 +4,9 @@ import type sqlite3 from 'sqlite3';
 import crypto from 'crypto';
 import { logger } from './logger';
 
+/** bot_metrics/metrics key under which <= 1.3.9 stored the S3 encryption key. */
+const LEGACY_S3_KEY_METRIC = 's3_encryption_key';
+
 export interface PMThreadData {
   ircNick: string;
   threadId: string;
@@ -518,25 +521,30 @@ export class PersistenceService {
     });
   }
 
-  /**
-   * Save the S3 encryption key to database
-   * This key is used to encrypt/decrypt S3 credentials
-   */
-  async saveEncryptionKey(key: string): Promise<void> {
-    await this.saveMetric('s3_encryption_key', key);
-    logger.info('S3 encryption key saved to database');
+  async deleteMetric(key: string): Promise<void> {
+    return this.writeWithRetry(async () => new Promise<void>((resolve, reject) => {
+      this.db.run('DELETE FROM bot_metrics WHERE key = ?', [key], (err) => {
+        if (err) {
+          logger.error('Failed to delete metric:', err);
+          reject(err);
+        } else {
+          resolve();
+        }
+      });
+    }));
   }
 
   /**
-   * Get the S3 encryption key from database
-   * Returns null if not found
+   * Read the S3 encryption key that versions <= 1.3.9 stored in the database (beside the
+   * ciphertext it protects). Only used to migrate it to the key file; see s3-key-store.ts.
    */
-  async getEncryptionKey(): Promise<string | null> {
-    const key = await this.getMetric('s3_encryption_key');
-    if (key) {
-      logger.debug('S3 encryption key loaded from database');
-    }
-    return key;
+  async getLegacyEncryptionKey(): Promise<string | null> {
+    return this.getMetric(LEGACY_S3_KEY_METRIC);
+  }
+
+  /** Remove the legacy database copy of the S3 encryption key once migrated. */
+  async deleteLegacyEncryptionKey(): Promise<void> {
+    await this.deleteMetric(LEGACY_S3_KEY_METRIC);
   }
 
   /**

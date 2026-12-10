@@ -278,11 +278,14 @@ S3_BUCKET=discord-attachments
 S3_ACCESS_KEY_ID=your_access_key
 S3_SECRET_ACCESS_KEY=your_secret_key
 
-# S3 Configuration Security (Optional - auto-generated if not set)
-# The bot will generate this automatically if not provided
-# Save the generated key from bot response to persist across restarts
-# Or generate manually: node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"
+# Key that encrypts per-guild S3 credentials stored in the database (optional).
+# If unset, the first `/s3 config set` generates one and saves it to `<dbPath>.key`
+# (mode 0600) beside the database; back that file up together with the database.
+# Generate manually: node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"
 S3_CONFIG_ENCRYPTION_KEY=your_64_character_hex_key_here
+
+# Database location (optional; the `dbPath` config option takes precedence)
+IRC_DISC_DB_PATH=./discord-irc.db
 
 # Monitoring
 METRICS_ENABLED=true
@@ -435,10 +438,13 @@ Comprehensive S3 file storage management with per-guild configuration
 
 **Requirements:**
 - Administrator permissions required
-- **Encryption key**: Auto-generated on first `/s3 config set` if not provided
-  - Bot displays generated key in response - save it to environment variable
-  - Or provide your own 64-character hex key via `encryption_key` parameter
-  - Required to decrypt credentials after bot restart
+- **Encryption key**: credentials are encrypted with `S3_CONFIG_ENCRYPTION_KEY`
+  - If that is unset, the first `/s3 config set` generates a key and saves it to
+    `<dbPath>.key` (mode 0600) on the bot host; it is never shown in Discord
+  - Keep the key file (or the env var) with your database backups: without it, stored
+    S3 credentials cannot be decrypted
+  - Versions ≤ 1.3.9 stored the key inside the database; it is migrated to the key file
+    and removed from the database on first start
 - S3 bucket must exist and be accessible with provided credentials
 
 #### `/irc-mentions [subcommand]`

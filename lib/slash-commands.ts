@@ -11,7 +11,7 @@ import {
   MessageActionRow,
   MessageButton
 } from 'discord.js';
-import { randomBytes } from 'node:crypto';
+import { S3_KEY_ENV } from './s3-key-store';
 import { logger } from './logger';
 import Bot from './bot';
 import { S3Uploader } from './s3-uploader';
@@ -1143,35 +1143,10 @@ async function handleS3ConfigCommands(interaction: CommandInteraction, bot: Bot,
     case 'set': {
       await interaction.deferReply({ ephemeral: true });
 
-      // Get or generate encryption key
-      let encryptionKey: string;
-      let keyWasGenerated = false;
-
-      const providedKey = interaction.options.getString('encryption_key');
-      if (!providedKey) {
-        // Check if we already have one in env or generate new one
-        const envKey = process.env.S3_CONFIG_ENCRYPTION_KEY;
-        if (envKey) {
-          encryptionKey = envKey;
-        } else {
-          // Generate a new encryption key
-          encryptionKey = randomBytes(32).toString('hex');
-          keyWasGenerated = true;
-          // Set it in the current process environment for this session
-          process.env.S3_CONFIG_ENCRYPTION_KEY = encryptionKey;
-        }
-      } else {
-        // User provided a key - validate it
-        if (providedKey.length !== 64 || !/^[0-9a-fA-F]+$/.test(providedKey)) {
-          await interaction.editReply({
-            content: '❌ **Invalid Encryption Key**\n\nKey must be 64 hexadecimal characters.\nGenerate: `node -e "console.log(require(\'crypto\').randomBytes(32).toString(\'hex\'))"`'
-          });
-          return;
-        }
-        encryptionKey = providedKey;
-        // Set the provided key as the active one
-        process.env.S3_CONFIG_ENCRYPTION_KEY = encryptionKey;
-      }
+      // Never rotate an existing key here: it is shared by every guild's stored config.
+      const keyWasGenerated = !process.env[S3_KEY_ENV];
+      // Persisted by the key store; the key itself is never echoed to Discord.
+      await bot.s3KeyStore.getOrCreate();
 
       const bucket = interaction.options.getString('bucket', true);
       const region = interaction.options.getString('region', true);
@@ -1194,9 +1169,6 @@ async function handleS3ConfigCommands(interaction: CommandInteraction, bot: Bot,
         if (!bot.persistence) throw new Error('Database not available');
         await bot.persistence.saveS3Config(s3Config);
 
-        // Save encryption key to database for persistence across restarts
-        await bot.persistence.saveEncryptionKey(encryptionKey);
-
         const testUploader = new S3Uploader({ region, bucket, accessKeyId, secretAccessKey, endpoint, keyPrefix, forcePathStyle: s3Config.forcePathStyle });
         const testResult = await testUploader.testConnection();
 
@@ -1208,13 +1180,12 @@ async function handleS3ConfigCommands(interaction: CommandInteraction, bot: Bot,
           responseMessage = `⚠️ **S3 Saved (Test Failed)**\n\nBucket: \`${bucket}\`\nTest: ❌ ${testResult.error}\n\nVerify credentials.`;
         }
 
-        // Add encryption key information if it was generated
+        // Tell the admin where a freshly generated key lives (the key itself is not shown)
         if (keyWasGenerated) {
-          responseMessage += '\n\n🔐 **Auto-Generated Encryption Key**\n';
-          responseMessage += '✅ Key automatically saved to database\n';
-          responseMessage += '✅ Will persist across bot restarts\n';
-          responseMessage += '\n💡 **Optional:** Export for external backups:\n';
-          responseMessage += '```\n' + encryptionKey + '\n```';
+          const location = bot.s3KeyStore.filePath
+            ? `saved to \`${bot.s3KeyStore.filePath}\` on the bot host (back it up with the database, or set ${S3_KEY_ENV})`
+            : `held in memory only (in-memory database); set ${S3_KEY_ENV} to persist S3 configs`;
+          responseMessage += `\n\n🔐 **Encryption key generated** and ${location}.`;
         }
 
         if (testResult.success) {
@@ -1729,7 +1700,6 @@ export const s3Command: SlashCommand = {
           { type: 'STRING', name: 'endpoint', description: 'S3-compatible endpoint', required: false },
           { type: 'STRING', name: 'key_prefix', description: 'Folder prefix', required: false },
           { type: 'INTEGER', name: 'max_file_size_mb', description: 'Max MB (1-500, default: 100)', required: false },
-          { type: 'STRING', name: 'encryption_key', description: 'Encryption key (auto-generated if omitted)', required: false },
           { type: 'STRING', name: 'default_folder', description: 'Default subfolder for uploads', required: false },
           { type: 'BOOLEAN', name: 'auto_share_to_irc', description: 'Auto-share uploads to IRC (default: false)', required: false },
           { type: 'STRING', name: 'url_shortener_prefix', description: 'URL shortener prefix (e.g., https://short.link/)', required: false }

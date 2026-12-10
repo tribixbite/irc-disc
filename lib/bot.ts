@@ -46,6 +46,10 @@ import { MentionDetector, MentionConfig } from './mention-detector';
 import { StatusNotificationManager } from './status-notifications';
 import { IRCUserManager } from './irc-user-manager';
 import { RateLimiter, RateLimitConfig } from './rate-limiter';
+import { S3KeyStore, keyFilePathFor } from './s3-key-store';
+
+/** Database file used when neither the dbPath option nor IRC_DISC_DB_PATH is set. */
+const DEFAULT_DB_PATH = './discord-irc.db';
 
 /** Shape of an irc-upd parsed protocol message, as passed to its 'error' event. */
 interface IrcProtocolMessage {
@@ -170,6 +174,8 @@ class Bot {
   // Private Message functionality
   privateMessages;
   pmChannelId;
+  /** Source of the key encrypting stored S3 credentials (see s3-key-store.ts). */
+  s3KeyStore: S3KeyStore;
   pmThreadPrefix;
   pmAutoArchive;
   pmThreads: LRUCache<string, string>; // ircNick -> threadId mapping with LRU eviction
@@ -244,9 +250,11 @@ class Bot {
     this.ircOptions = options.ircOptions;
     
     // Initialize persistence service with configurable cleanup thresholds
-    // dbPath precedence: config option > IRC_DISC_DB_PATH env > backend default (./discord-irc.db)
+    // dbPath precedence: config option > IRC_DISC_DB_PATH env > ./discord-irc.db
+    const dbPath = (options.dbPath as string | undefined) ?? process.env.IRC_DISC_DB_PATH ?? DEFAULT_DB_PATH;
+    this.s3KeyStore = new S3KeyStore(keyFilePathFor(dbPath));
     this.persistence = new PersistenceService(
-      (options.dbPath as string | undefined) ?? process.env.IRC_DISC_DB_PATH,
+      dbPath,
       options.dbCleanupPMThreadDays as number | undefined,
       options.dbCleanupChannelUsersDays as number | undefined
     );
@@ -446,14 +454,8 @@ class Bot {
     // Initialize persistence service first
     await this.persistence.initialize();
 
-    // Load S3 encryption key from database if not in environment
-    if (!process.env.S3_CONFIG_ENCRYPTION_KEY) {
-      const dbEncryptionKey = await this.persistence.getEncryptionKey();
-      if (dbEncryptionKey) {
-        process.env.S3_CONFIG_ENCRYPTION_KEY = dbEncryptionKey;
-        logger.info('S3 encryption key loaded from database');
-      }
-    }
+    // Resolve the S3 credential encryption key (env > key file > migrated legacy DB copy)
+    await this.s3KeyStore.load(this.persistence);
 
     // Load existing data from persistence
     const persistedPMThreads = await this.persistence.getAllPMThreads();

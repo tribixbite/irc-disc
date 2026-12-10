@@ -66,3 +66,4 @@ fix*.md
 
 # Build artifacts
 *.tgz
+*.key
