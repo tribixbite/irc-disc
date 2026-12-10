@@ -263,6 +263,34 @@ describe('Bot Events', () => {
     expect(bot.channelUsers).toEqual({ '#channel': channelNicks });
   });
 
+  it('should track a join that arrives before NAMES without throwing', async () => {
+    bot.channelUsers = {};
+    bot.ircClient.emit('join', '#channel', 'early');
+    await sleep(15);
+    expect(logger.error).not.toHaveBeenCalled();
+    expect(bot.channelUsers['#channel']).toEqual(new Set(['early']));
+  });
+
+  it('should track channel members even when ircStatusNotices is off', () => {
+    bot.channelUsers = {};
+    bot.ircClient.emit('names', '#channel', { [bot.nickname]: '', alice: '@' });
+    expect(bot.channelUsers['#channel']).toEqual(new Set([bot.nickname, 'alice']));
+  });
+
+  it('should send IRC connection notifications to a mapped Discord channel', () => {
+    const notify = vi.fn().mockResolvedValue(true);
+    bot.statusNotifications.sendIRCConnectedNotification = notify;
+    // findDiscordChannel is keyed by IRC channel name
+    vi.mocked(bot.findDiscordChannel).mockImplementation((ircChannel: string) =>
+      (ircChannel === '#irc' ? { [TEST_HACK_CHANNEL]: true } : null) as never
+    );
+
+    bot.ircClient.emit('registered', 'Welcome');
+
+    expect(bot.findDiscordChannel).toHaveBeenCalledWith('#irc');
+    expect(notify).toHaveBeenCalledOnce();
+  });
+
   it('should not announce itself joining by default', async () => {
     const bot = createBot({ ...config, ircStatusNotices: true });
     await bot.connect();

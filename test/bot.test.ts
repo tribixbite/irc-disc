@@ -359,6 +359,60 @@ describe('Bot', async () => {
     expect(sayMock).not.toHaveBeenCalled();
   });
 
+  it('should ignore unmapped channels entirely while IRC is down', async () => {
+    bot.ircClient.emit('netError', new Error('down'));
+    const reply = vi.fn().mockResolvedValue(undefined);
+    const checkMessage = vi.spyOn(bot.rateLimiter, 'checkMessage');
+    const message = messageFor({
+      content: 'hello',
+      mentions: { users: [] },
+      channel: { name: 'wrongdiscord' },
+      author: { username: 'otherauthor', id: 'not bot id' },
+      guild: guild,
+    });
+    message.reply = reply;
+
+    await bot.sendToIRC(message);
+
+    expect(reply).not.toHaveBeenCalled();
+    expect(checkMessage).not.toHaveBeenCalled();
+  });
+
+  it('should tell the author when a bridged message is dropped because IRC is down', async () => {
+    bot.ircClient.emit('netError', new Error('down'));
+    const reply = vi.fn().mockResolvedValue(undefined);
+    const checkMessage = vi.spyOn(bot.rateLimiter, 'checkMessage');
+    const message = messageFor({
+      content: 'hello',
+      mentions: { users: [] },
+      channel: { name: 'discord' },
+      author: { username: 'otherauthor', id: 'not bot id' },
+      guild: guild,
+    });
+    message.reply = reply;
+
+    await bot.sendToIRC(message);
+
+    expect(reply).toHaveBeenCalledOnce();
+    expect(checkMessage).not.toHaveBeenCalled(); // nothing sent, nothing counted
+    expect(sayMock).not.toHaveBeenCalled();
+  });
+
+  it('should not count unmapped-channel chatter toward the rate limit', async () => {
+    const checkMessage = vi.spyOn(bot.rateLimiter, 'checkMessage');
+    const message = messageFor({
+      content: 'hello',
+      mentions: { users: [] },
+      channel: { name: 'wrongdiscord' },
+      author: { username: 'otherauthor', id: 'not bot id' },
+      guild: guild,
+    });
+
+    await bot.sendToIRC(message);
+
+    expect(checkMessage).not.toHaveBeenCalled();
+  });
+
   it('should break mentions when parallelPingFix is enabled', async () => {
     const newConfig = { ...config, parallelPingFix: true };
     await setCustomBot(newConfig);

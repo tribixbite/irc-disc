@@ -486,9 +486,9 @@ class Bot {
 
     const channelUsersData = await this.persistence.getAllChannelUsers();
 
-    // Convert Set data back to the expected format
+    // Normalise to Sets: the node backend returns Sets, the bun backend string arrays
     for (const [channel, users] of Object.entries(channelUsersData)) {
-      this.channelUsers[channel] = users;
+      this.channelUsers[channel] = new Set(users as Iterable<string>);
     }
     
     // Load message sync history from persistence
@@ -1228,7 +1228,8 @@ class Bot {
       
       // Update channel users tracking
       if (!isBotEvent) {
-        this.channelUsers[channel].add(nick);
+        // A join can arrive before NAMES has populated the channel
+        (this.channelUsers[channel] ??= new Set()).add(nick);
         // Save updated channel users to persistence (don't await to avoid blocking)
         this.saveChannelUsersToPersistence(channel).catch((error) => {
           logger.error('Failed to save channel users after join:', error);
@@ -1362,7 +1363,8 @@ class Bot {
 
     this.ircClient.on('names', (channelName, nicks) => {
       logger.debug('Received names:', channelName, nicks);
-      if (!this.ircStatusNotices) return;
+      // Always track membership: quit/nick handling and status notifications rely on it,
+      // not only the legacy ircStatusNotices output.
       const channel = channelName.toLowerCase();
       this.channelUsers[channel] = new Set(Object.keys(nicks));
       // Save initial channel users to persistence (don't await to avoid blocking)
@@ -1507,68 +1509,57 @@ class Bot {
       return;
     }
 
-    const messageContent = this.parseText(message);
+    // Only bridged channels are handled at all. Resolve the mapping before anything else so
+    // unmapped channels never get "IRC down" replies or count toward a user's rate limit.
+    if (!isTextChannel(message.channel)) return;
+    const channelName = `#${message.channel.name}`;
+    const ircChannel =
+      this.channelMapping[message.channel.id] ||
+      this.channelMapping[channelName];
+    if (!ircChannel) return;
 
-    // Skip rate limiting when IRC is down to prevent penalizing users
-    // for messages that won't be sent anyway
-    if (!this.isIRCConnected()) {
-      logger.debug(`Skipping rate limit check for ${author.username} - IRC connection is down, message won't be sent`);
-      // Message will be silently dropped later when IRC send fails
-      // No point in rate limiting something that won't go through
-    } else {
-      // Check rate limiting (only when IRC is up)
-      const rateLimitResult = this.rateLimiter.checkMessage(
-        author.id,
-        author.username,
-        messageContent
-      );
-
-      if (rateLimitResult) {
-        logger.warn(`Message from ${author.username} (${author.id}) blocked by rate limiter: ${rateLimitResult}`);
-
-        // Record blocked message
-        this.metrics.recordMessageBlocked();
-        if (rateLimitResult.includes('warning')) {
-          this.metrics.recordUserWarned();
-        } else if (rateLimitResult.includes('blocked')) {
-          this.metrics.recordUserBlocked();
-        }
-        if (rateLimitResult.includes('spam')) {
-          this.metrics.recordSpamDetected();
-        }
-
-        // Send warning to Discord user via DM (optional, can be disabled)
-        try {
-          const warningMessage = `⚠️ **Rate Limit Warning**\n\n${rateLimitResult}\n\nPlease slow down your message sending rate.`;
-          await author.send(warningMessage);
-        } catch (error) {
-          logger.debug(`Could not send rate limit warning DM to ${author.username}:`, error);
-        }
-
-        return; // Block the message
-      }
-    }
-
-    // Check if IRC is connected before attempting to send
+    // Tell the author when IRC is down instead of silently dropping the message. Rate
+    // limiting is skipped in that case: nothing is sent, so nothing should count.
     if (!this.isIRCConnected()) {
       logger.warn(`Message from ${author.username} dropped - IRC not connected`);
-
-      // Reply to the user's message to alert them
       try {
         await message.reply('⚠️ **Message not sent** - IRC connection is down. Your message was not delivered to IRC. Please wait for reconnection.');
       } catch (error) {
         logger.debug(`Could not reply to ${author.username} about dropped message:`, error);
       }
-
-      return; // Don't attempt to send
+      return;
     }
 
-    if (!isTextChannel(message.channel)) return;
+    const messageContent = this.parseText(message);
 
-    const channelName = `#${message.channel.name}`;
-    const ircChannel =
-      this.channelMapping[message.channel.id] ||
-      this.channelMapping[channelName];
+    const rateLimitResult = this.rateLimiter.checkMessage(
+      author.id,
+      author.username,
+      messageContent
+    );
+    if (rateLimitResult) {
+      logger.warn(`Message from ${author.username} (${author.id}) blocked by rate limiter: ${rateLimitResult}`);
+
+      this.metrics.recordMessageBlocked();
+      if (rateLimitResult.includes('warning')) {
+        this.metrics.recordUserWarned();
+      } else if (rateLimitResult.includes('blocked')) {
+        this.metrics.recordUserBlocked();
+      }
+      if (rateLimitResult.includes('spam')) {
+        this.metrics.recordSpamDetected();
+      }
+
+      // Tell the user why their message did not go through
+      try {
+        const warningMessage = `⚠️ **Rate Limit Warning**\n\n${rateLimitResult}\n\nPlease slow down your message sending rate.`;
+        await author.send(warningMessage);
+      } catch (error) {
+        logger.debug(`Could not send rate limit warning DM to ${author.username}:`, error);
+      }
+
+      return;
+    }
 
     logger.debug(
       'Channel Mapping',
@@ -2183,9 +2174,10 @@ class Bot {
       return;
     }
 
-    // Send notification to first available Discord channel
-    for (const [discordChannelId] of channelMappingEntries) {
-      const discordChannel = this.findDiscordChannel(discordChannelId);
+    // Send notification to the first mapped Discord channel that resolves.
+    // findDiscordChannel takes an IRC channel name, so iterate the IRC side of the mapping.
+    for (const ircChannel of Object.keys(this.invertedMapping as Record<string, string>)) {
+      const discordChannel = this.findDiscordChannel(ircChannel);
       if (discordChannel && isTextChannel(discordChannel as AnyChannel)) {
         const textChannel = discordChannel as TextChannel;
 
