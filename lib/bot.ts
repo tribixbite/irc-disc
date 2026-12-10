@@ -47,6 +47,26 @@ import { StatusNotificationManager } from './status-notifications';
 import { IRCUserManager } from './irc-user-manager';
 import { RateLimiter, RateLimitConfig } from './rate-limiter';
 
+/** Shape of an irc-upd parsed protocol message, as passed to its 'error' event. */
+interface IrcProtocolMessage {
+  command?: string;
+  rawCommand?: string;
+  args?: string[];
+}
+
+/**
+ * Render an irc-upd 'error' payload (a parsed IRC error reply, or an Error thrown from a
+ * listener) as a short log string, e.g. "401 err_nosuchnick: bot someone No such nick".
+ */
+function describeIrcError(error: unknown): string {
+  if (error instanceof Error) return error.message;
+  if (error && typeof error === 'object') {
+    const { command, rawCommand, args } = error as IrcProtocolMessage;
+    return `${rawCommand ?? '?'} ${command ?? ''}: ${(args ?? []).join(' ')}`.trim();
+  }
+  return String(error);
+}
+
 /** Discord API error code for "Unknown Channel" (channel or thread was deleted). */
 const DISCORD_UNKNOWN_CHANNEL = 10003;
 
@@ -950,9 +970,14 @@ class Bot {
   }
 
   private attachIRCListeners() {
+    // One transport loss produces several events (netError then abort); only the first one
+    // per connection is acted on. Re-armed when the server accepts our registration.
+    let disconnectHandled = false;
+
     this.ircClient.on('registered', (message) => {
       logger.info('✅ Connected and registered to IRC');
       logger.debug('Registered event: ', message);
+      disconnectHandled = false;
 
       // Update connection state
       this.ircConnected = true;
@@ -1056,10 +1081,6 @@ class Bot {
       });
     });
 
-    // CRITICAL: Use a flag to prevent multiple error handlers from triggering duplicate reconnections
-    // IRC library fires multiple events on disconnect (error, close, abort, netError)
-    let disconnectHandled = false;
-
     const handleIRCDisconnect = (reason: string, error?: Error) => {
       // Only handle the first disconnect event to prevent duplicate reconnections
       if (disconnectHandled || this.ircReconnecting) {
@@ -1080,15 +1101,15 @@ class Bot {
       this.metrics.recordIRCDisconnected();
       this.metrics.recordConnectionError();
       this.recoveryManager.recordFailure('irc', error || new Error(reason));
-
-      // Reset flag after a delay to allow future disconnect handling
-      setTimeout(() => {
-        disconnectHandled = false;
-      }, 5000);
     };
 
-    this.ircClient.on('error', (error) => {
-      handleIRCDisconnect(error?.message || 'IRC error', error);
+    // irc-upd emits 'error' for IRC *protocol* error replies on a healthy connection
+    // (401 no such nick, 404 cannot send to channel, 482 not channel operator, CAP NAK, ...)
+    // and for exceptions thrown by our own 'raw' listeners. Neither means the socket is
+    // gone, so they must not trigger a reconnect. Transport loss is reported separately via
+    // 'netError' (socket error) and 'abort' (socket closed; retryCount is 0).
+    this.ircClient.on('error', (error: unknown) => {
+      logger.warn('IRC error reply (connection unaffected):', describeIrcError(error));
     });
 
     this.ircClient.on('abort', () => {

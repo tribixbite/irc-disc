@@ -101,11 +101,9 @@ describe('Bot Events', () => {
     expect(discordCall).toBeDefined();
     // @ts-expect-error mock call type
     expect(discordCall[1]).toEqual(discordError);
-    // Find the IRC error log call (with emoji prefix)
-    const ircCall = mock.calls.find((call: unknown[]) => call[0] === '❌ Received error event from IRC');
-    expect(ircCall).toBeDefined();
-    // @ts-expect-error mock call type
-    expect(ircCall[1]).toEqual(ircError);
+    // IRC 'error' events are protocol error replies, logged as warnings without
+    // affecting the connection
+    expect(logger.warn).toHaveBeenCalledWith('IRC error reply (connection unaffected):', 'irc');
   });
 
   it('should warn log on warn events from discord', () => {

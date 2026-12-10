@@ -101,13 +101,12 @@ describe('IRC Connection Monitoring', () => {
       expect(bot.isIRCConnected()).toBe(true);
     });
 
-    it('should update to disconnected state on error event', () => {
+    it('should stay connected on an IRC error reply', () => {
       bot.ircClient.emit('registered', 'Welcome');
       expect(bot.isIRCConnected()).toBe(true);
 
-      const error = new Error('Connection error');
-      bot.ircClient.emit('error', error);
-      expect(bot.isIRCConnected()).toBe(false);
+      bot.ircClient.emit('error', { command: 'err_chanoprivsneeded', rawCommand: '482', args: ['bot', '#c', 'Not op'] });
+      expect(bot.isIRCConnected()).toBe(true);
     });
 
     it('should update to disconnected state on abort event', () => {
@@ -122,7 +121,7 @@ describe('IRC Connection Monitoring', () => {
       bot.ircClient.emit('registered', 'Welcome');
       expect(bot.isIRCConnected()).toBe(true);
 
-      bot.ircClient.emit('close');
+      bot.ircClient.emit('abort');
       expect(bot.isIRCConnected()).toBe(false);
     });
 
@@ -189,13 +188,12 @@ describe('IRC Connection Monitoring', () => {
       expect(recordSuccessSpy).toHaveBeenCalledWith('irc');
     });
 
-    it('should record failure on IRC error event', () => {
+    it('should not record a failure on an IRC error reply', () => {
       const recordFailureSpy = vi.spyOn(bot.recoveryManager, 'recordFailure');
-      const error = new Error('Test error');
 
-      bot.ircClient.emit('error', error);
+      bot.ircClient.emit('error', new Error('Test error'));
 
-      expect(recordFailureSpy).toHaveBeenCalledWith('irc', error);
+      expect(recordFailureSpy).not.toHaveBeenCalled();
     });
 
     it('should record failure on IRC abort event', () => {
@@ -237,13 +235,13 @@ describe('IRC Connection Monitoring', () => {
       expect(recordConnectedSpy).toHaveBeenCalled();
     });
 
-    it('should record IRC disconnected metric on error event', () => {
+    it('should not record IRC disconnected metric on an IRC error reply', () => {
       bot.ircClient.emit('registered', 'Welcome');
       const recordDisconnectedSpy = vi.spyOn(bot.metrics, 'recordIRCDisconnected');
 
       bot.ircClient.emit('error', new Error('Test error'));
 
-      expect(recordDisconnectedSpy).toHaveBeenCalled();
+      expect(recordDisconnectedSpy).not.toHaveBeenCalled();
     });
 
     it('should record IRC disconnected metric on abort event', () => {
@@ -325,22 +323,24 @@ describe('IRC Connection Monitoring', () => {
       await sleep(10);
       bot.ircClient.emit('message', 'user2', '#channel', 'message 2');
 
-      // Connection drops mid-session
-      const error = new Error('Connection lost');
-      bot.ircClient.emit('error', error);
-
-      expect(bot.isIRCConnected()).toBe(false);
-      expect(logger.error).toHaveBeenCalledWith(
-        '❌ Received error event from IRC',
-        error
+      // A protocol error reply (e.g. 401 no such nick) does not drop the connection
+      bot.ircClient.emit('error', { command: 'err_nosuchnick', rawCommand: '401', args: ['bot', 'ghost', 'No such nick/channel'] });
+      expect(bot.isIRCConnected()).toBe(true);
+      expect(logger.warn).toHaveBeenCalledWith(
+        'IRC error reply (connection unaffected):',
+        '401 err_nosuchnick: bot ghost No such nick/channel'
       );
+
+      // A socket error does
+      bot.ircClient.emit('netError', new Error('Connection lost'));
+      expect(bot.isIRCConnected()).toBe(false);
     });
 
     it('should log warning on connection abort', () => {
       bot.ircClient.emit('registered', 'Welcome');
       bot.ircClient.emit('abort');
 
-      expect(logger.warn).toHaveBeenCalledWith('❌ IRC connection aborted');
+      expect(logger.warn).toHaveBeenCalledWith('❌ IRC disconnected: Connection aborted');
       expect(bot.isIRCConnected()).toBe(false);
     });
 
@@ -348,7 +348,7 @@ describe('IRC Connection Monitoring', () => {
       const error = new Error('Network failure');
       bot.ircClient.emit('netError', error);
 
-      expect(logger.error).toHaveBeenCalledWith('❌ IRC network error:', error);
+      expect(logger.warn).toHaveBeenCalledWith('❌ IRC disconnected: Network error: Network failure');
       expect(bot.isIRCConnected()).toBe(false);
     });
   });
@@ -356,7 +356,7 @@ describe('IRC Connection Monitoring', () => {
   describe('Connection State Persistence', () => {
     it('should maintain disconnected state across multiple error events', () => {
       bot.ircClient.emit('error', new Error('Error 1'));
-      expect(bot.isIRCConnected()).toBe(false);
+      expect(bot.isIRCConnected()).toBe(false); // never registered
 
       bot.ircClient.emit('netError', new Error('Error 2'));
       expect(bot.isIRCConnected()).toBe(false);
@@ -387,26 +387,24 @@ describe('IRC Connection Monitoring', () => {
       expect(logger.info).toHaveBeenCalledWith('✅ Connected and registered to IRC');
     });
 
-    it('should log all error events', () => {
-      const error = new Error('Test error');
-      bot.ircClient.emit('error', error);
+    it('should log IRC error replies as warnings', () => {
+      bot.ircClient.emit('error', new Error('Test error'));
 
-      expect(logger.error).toHaveBeenCalledWith(
-        '❌ Received error event from IRC',
-        error
+      expect(logger.warn).toHaveBeenCalledWith(
+        'IRC error reply (connection unaffected):',
+        'Test error'
       );
     });
 
-    it('should log all disconnection events', () => {
+    it('should handle only the first of several events for one disconnect', () => {
+      bot.ircClient.emit('registered', 'Welcome');
+      bot.ircClient.emit('netError', new Error('Network error'));
       bot.ircClient.emit('abort');
-      expect(logger.warn).toHaveBeenCalledWith('❌ IRC connection aborted');
 
-      bot.ircClient.emit('close');
-      expect(logger.warn).toHaveBeenCalledWith('❌ IRC connection closed');
-
-      const netError = new Error('Network error');
-      bot.ircClient.emit('netError', netError);
-      expect(logger.error).toHaveBeenCalledWith('❌ IRC network error:', netError);
+      const disconnectLogs = vi.mocked(logger.warn).mock.calls.filter(
+        (call: unknown[]) => typeof call[0] === 'string' && call[0].startsWith('❌ IRC disconnected')
+      );
+      expect(disconnectLogs).toEqual([['❌ IRC disconnected: Network error: Network error']]);
     });
   });
 
@@ -473,7 +471,7 @@ describe('IRC Connection Monitoring', () => {
 
       // Connection drops during operation
       await sleep(10);
-      bot.ircClient.emit('error', new Error('Connection lost'));
+      bot.ircClient.emit('netError', new Error('Connection lost'));
 
       // Check should now show disconnected
       expect(bot.isIRCConnected()).toBe(false);
@@ -633,7 +631,7 @@ describe('IRC Connection Monitoring', () => {
       const recordDisconnectedSpy = vi.spyOn(bot.metrics, 'recordIRCDisconnected');
 
       const error = new Error('Test error');
-      bot.ircClient.emit('error', error);
+      bot.ircClient.emit('netError', error);
 
       // All state updates should be consistent
       expect(bot.isIRCConnected()).toBe(false);
