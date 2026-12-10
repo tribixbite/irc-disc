@@ -9,7 +9,17 @@ export interface RecoveryConfig {
   healthCheckInterval: number; // Health check interval in ms
   circuitBreakerThreshold: number; // Failed attempts before circuit breaker trips
   circuitBreakerTimeout: number; // Circuit breaker timeout in ms
+  /**
+   * How long one reconnection attempt may take before it counts as failed. Must exceed the
+   * bot's own reconnect duration (2 s cleanup + DNS + 30 s registration timeout).
+   */
+  attemptTimeout: number;
 }
+
+type Service = 'discord' | 'irc';
+
+/** Recovery attempts kept for statistics (oldest dropped first). */
+const MAX_RECOVERY_HISTORY = 100;
 
 export interface ConnectionHealth {
   isHealthy: boolean;
@@ -36,9 +46,9 @@ export class RecoveryManager extends EventEmitter {
   private recoveryHistory: RecoveryAttempt[] = [];
   private circuitBreakers: Map<string, number> = new Map(); // service -> trip time
   
-  // Recovery state
-  private isRecovering = false;
-  private recoveryPromise?: Promise<void>;
+  // Services with a recovery loop in progress. Tracked per service so an IRC failure
+  // during a Discord recovery (or vice versa) is not silently dropped.
+  private recovering = new Set<Service>();
 
   constructor(config: Partial<RecoveryConfig> = {}) {
     super();
@@ -50,6 +60,7 @@ export class RecoveryManager extends EventEmitter {
       healthCheckInterval: 30000, // 30 seconds
       circuitBreakerThreshold: 3,
       circuitBreakerTimeout: 300000, // 5 minutes
+      attemptTimeout: 45000, // 45 seconds
       ...config
     };
 
@@ -132,9 +143,9 @@ export class RecoveryManager extends EventEmitter {
   /**
    * Trigger recovery process for a failed service
    */
-  private async triggerRecovery(service: 'discord' | 'irc', error: Error): Promise<void> {
-    if (this.isRecovering) {
-      logger.debug(`Recovery already in progress, skipping trigger for ${service}`);
+  private async triggerRecovery(service: Service, error: Error): Promise<void> {
+    if (this.recovering.has(service)) {
+      logger.debug(`Recovery already in progress for ${service}, skipping trigger`);
       return;
     }
 
@@ -143,15 +154,19 @@ export class RecoveryManager extends EventEmitter {
       return;
     }
 
-    this.isRecovering = true;
-    this.recoveryPromise = this.executeRecovery(service, error);
-    
+    this.recovering.add(service);
     try {
-      await this.recoveryPromise;
+      await this.executeRecovery(service, error);
+    } catch (recoveryError) {
+      logger.error(`Recovery loop for ${service} failed unexpectedly:`, recoveryError);
     } finally {
-      this.isRecovering = false;
-      this.recoveryPromise = undefined;
+      this.recovering.delete(service);
     }
+  }
+
+  /** True while a recovery loop is running for `service` (or for any service). */
+  isRecoveringService(service?: Service): boolean {
+    return service ? this.recovering.has(service) : this.recovering.size > 0;
   }
 
   /**
@@ -180,49 +195,56 @@ export class RecoveryManager extends EventEmitter {
       try {
         // Emit recovery attempt event for the bot to handle
         const success = await this.attemptRecovery(service);
-        
+
         recoveryAttempt.success = success;
-        this.recoveryHistory.push(recoveryAttempt);
-        
+        this.addHistory(recoveryAttempt);
+
         if (success) {
           logger.info(`Recovery successful for ${service} on attempt ${attempt}`);
           this.recordSuccess(service);
           this.emit('recoverySucceeded', service, attempt);
           return;
-        } else {
-          logger.warn(`Recovery attempt ${attempt} failed for ${service}`);
         }
-        
+        logger.warn(`Recovery attempt ${attempt} failed for ${service}`);
       } catch (error) {
         recoveryAttempt.error = error as Error;
-        this.recoveryHistory.push(recoveryAttempt);
-        
+        this.addHistory(recoveryAttempt);
         logger.error(`Recovery attempt ${attempt} failed for ${service}:`, error);
-        
-        if (attempt === this.config.maxRetries) {
-          logger.error(`All recovery attempts exhausted for ${service}`);
-          this.emit('recoveryFailed', service, error);
-          throw new Error(`Recovery failed for ${service} after ${this.config.maxRetries} attempts`);
-        }
       }
+    }
+
+    // Every attempt failed. The bot's IRC supervisor keeps retrying periodically after this.
+    logger.error(`All ${this.config.maxRetries} recovery attempts exhausted for ${service}`);
+    this.emit('recoveryFailed', service, new Error(`Recovery failed for ${service} after ${this.config.maxRetries} attempts`));
+  }
+
+  private addHistory(attempt: RecoveryAttempt): void {
+    this.recoveryHistory.push(attempt);
+    if (this.recoveryHistory.length > MAX_RECOVERY_HISTORY) {
+      this.recoveryHistory.splice(0, this.recoveryHistory.length - MAX_RECOVERY_HISTORY);
     }
   }
 
   /**
    * Attempt to recover a specific service
    */
-  private async attemptRecovery(service: 'discord' | 'irc'): Promise<boolean> {
+  private async attemptRecovery(service: Service): Promise<boolean> {
     return new Promise((resolve) => {
+      let settled = false;
+      const timeout = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        logger.warn(`Recovery attempt for ${service} timed out after ${this.config.attemptTimeout}ms`);
+        resolve(false);
+      }, this.config.attemptTimeout);
+
       // Emit event for bot to handle the actual reconnection
       this.emit('attemptReconnection', service, (success: boolean) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timeout);
         resolve(success);
       });
-      
-      // Timeout after 30 seconds if no response
-      setTimeout(() => {
-        logger.warn(`Recovery attempt for ${service} timed out`);
-        resolve(false);
-      }, 30000);
     });
   }
 
@@ -256,6 +278,7 @@ export class RecoveryManager extends EventEmitter {
     this.healthCheckTimer = setInterval(() => {
       this.performHealthCheck();
     }, this.config.healthCheckInterval);
+    this.healthCheckTimer.unref?.();
     
     logger.debug(`Health checking started with ${this.config.healthCheckInterval}ms interval`);
   }
@@ -296,7 +319,7 @@ export class RecoveryManager extends EventEmitter {
     return {
       discord: { ...this.discordHealth },
       irc: { ...this.ircHealth },
-      isRecovering: this.isRecovering,
+      isRecovering: this.recovering.size > 0,
       circuitBreakers: Object.fromEntries(this.circuitBreakers),
       recoveryHistory: [...this.recoveryHistory.slice(-10)] // Last 10 attempts
     };
@@ -305,8 +328,8 @@ export class RecoveryManager extends EventEmitter {
   /**
    * Force a manual recovery attempt
    */
-  async forceRecovery(service: 'discord' | 'irc'): Promise<void> {
-    if (this.isRecovering) {
+  async forceRecovery(service: Service): Promise<void> {
+    if (this.recovering.has(service)) {
       throw new Error('Recovery already in progress');
     }
 

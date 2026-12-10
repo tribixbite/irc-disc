@@ -55,6 +55,12 @@ const DEFAULT_DB_PATH = './discord-irc.db';
 const DEFAULT_METRICS_PORT = 3001;
 const DEFAULT_METRICS_HOST = '127.0.0.1';
 
+/** Minimum gap between protocol-traffic health reports to the recovery manager. */
+const ALIVE_REPORT_INTERVAL_MS = 15_000;
+
+/** Delay before rejoining a bridged channel the bot was kicked from. */
+const KICK_REJOIN_DELAY_MS = 10_000;
+
 /** Shape of an irc-upd parsed protocol message, as passed to its 'error' event. */
 interface IrcProtocolMessage {
   command?: string;
@@ -225,10 +231,19 @@ class Bot {
   private ircRegistered: boolean = false;
   private ircReconnecting: boolean = false; // Guard against concurrent reconnections
   private lastIRCActivity: number = Date.now();
+  /** IRC supervisor: started in connect(), stopped only by disconnect(). */
   private ircHealthCheckInterval?: NodeJS.Timeout;
+  /** Periodic IRC user-data cleanup; one per bot, not one per registration. */
+  private ircUserCleanupInterval?: NodeJS.Timeout;
+  /** Set by disconnect() so a deliberate shutdown is not treated as a failure. */
+  private shuttingDown: boolean = false;
+  /** Last time protocol traffic was reported to the recovery manager, per service. */
+  private lastAliveReport: Record<'discord' | 'irc', number> = { discord: 0, irc: 0 };
 
-  // NickServ GHOST recovery
+  // NickServ GHOST recovery: at most one attempt per IRC connection
   private ghostAttempted: boolean = false;
+  /** Opt-out for GHOST recovery (`nickServGhost: false`); requires a password either way. */
+  private nickServGhost: boolean;
 
   constructor(options: Record<string, unknown>) {
     for (const field of REQUIRED_FIELDS) {
@@ -239,17 +254,7 @@ class Bot {
 
     validateChannelMapping(options.channelMapping);
 
-    this.discord = new discord.Client({
-      retryLimit: 3,
-      intents: [
-        Intents.FLAGS.GUILDS,
-        Intents.FLAGS.GUILD_MESSAGES,
-        Intents.FLAGS.GUILD_MESSAGE_REACTIONS,
-        Intents.FLAGS.GUILD_MEMBERS, // Required for member cache (nicknames, avatars)
-        Intents.FLAGS.MESSAGE_CONTENT // Required for message.content access (Discord.js v13+)
-      ],
-      partials: ['MESSAGE'], // Enable partial message support for edit/delete events
-    });
+    this.discord = Bot.createDiscordClient();
 
     // Add unique instance ID for debugging
     (this.discord as DiscordClientWithInstanceId)._instanceId = Math.random().toString(36).substring(7);
@@ -259,6 +264,7 @@ class Bot {
     this.nickname = options.nickname;
     this.ircOptions = options.ircOptions;
     this.ircConnectionOverrides = Bot.connectionOverridesFrom(options);
+    this.nickServGhost = options.nickServGhost !== false;
 
     // Initialize persistence service with configurable cleanup thresholds
     // dbPath precedence: config option > IRC_DISC_DB_PATH env > ./discord-irc.db
@@ -501,15 +507,7 @@ class Bot {
     try {
       logger.info(`[DIAGNOSTIC] Logging in to Discord with client instance: ${(this.discord as DiscordClientWithInstanceId)._instanceId}`);
       await this.discord.login(this.discordToken);
-      logger.info(`[DIAGNOSTIC] Discord login promise resolved for instance: ${(this.discord as DiscordClientWithInstanceId)._instanceId}`);
-
-      // Event loop canary to detect blocking (reduced frequency to avoid log bloat)
-      // Only log once per minute since the bot is stable
-      setInterval(() => {
-        logger.debug('[CANARY] Event loop is alive');
-      }, 60000);
-      logger.info('[DIAGNOSTIC] Event loop canary started (logs every 60s at debug level)');
-
+      logger.debug(`Discord login resolved for client instance ${(this.discord as DiscordClientWithInstanceId)._instanceId}`);
     } catch (error) {
       logger.error('Discord login promise rejected:', error);
       throw error; // Re-throw to ensure the application fails fast
@@ -565,6 +563,16 @@ class Bot {
       })();
     });
 
+    // The IRC supervisor runs for the bot's whole lifetime, starting now rather than on the
+    // first successful registration: if IRC is unreachable at startup it must still retry.
+    this.startIRCHealthMonitoring();
+
+    // IRC user data cleanup (every 6 hours), against whichever user manager is current
+    this.ircUserCleanupInterval = setInterval(() => {
+      this.ircUserManager?.cleanup();
+    }, 6 * 60 * 60 * 1000);
+    this.ircUserCleanupInterval.unref?.();
+
     // Start metrics HTTP server if configured
     if (this.metricsServer) {
       this.metricsServer.start();
@@ -572,22 +580,29 @@ class Bot {
   }
 
   async disconnect() {
-    // Stop IRC health monitoring
+    this.shuttingDown = true;
+
+    // Stop the IRC supervisor and periodic jobs
     this.stopIRCHealthMonitoring();
+    if (this.ircUserCleanupInterval) {
+      clearInterval(this.ircUserCleanupInterval);
+      this.ircUserCleanupInterval = undefined;
+    }
 
     // Update connection state
     this.ircConnected = false;
     this.ircRegistered = false;
 
-    this.ircClient.disconnect();
-    this.discord.destroy();
+    // Either client may be absent (IRC still initialising, or mid-reconnect)
+    this.ircClient?.disconnect();
+    this.discord?.destroy();
     for (const x of Object.values(this.webhooks)) {
       x.client.destroy();
     }
     // Save message sync history to persistence
     await this.messageSync.saveHistoryToPersistence();
     // Cleanup IRC user manager
-    this.ircUserManager.cleanup();
+    this.ircUserManager?.cleanup();
     // Stop metrics HTTP server
     if (this.metricsServer) {
       this.metricsServer.stop();
@@ -609,11 +624,17 @@ class Bot {
       try {
         logger.info(`Attempting to reconnect ${service}...`);
         
+        if (this.shuttingDown) {
+          callback(false);
+          return;
+        }
+        // Another path (the supervisor, or discord.js's own resume) may have restored the
+        // connection while the recovery manager was backing off: don't tear it down again.
         if (service === 'discord') {
-          const success = await this.reconnectDiscord();
+          const success = this.discord.isReady() || await this.reconnectDiscord();
           callback(success);
         } else if (service === 'irc') {
-          const success = await this.reconnectIRC();
+          const success = this.isIRCConnected() || await this.reconnectIRC();
           callback(success);
         }
       } catch (error) {
@@ -637,11 +658,7 @@ class Bot {
     this.recoveryManager.on('recoverySucceeded', (service, attempt) => {
       logger.info(`✅ Recovery successful for ${service} on attempt ${attempt}`);
       this.metrics.recordSuccess();
-
-      // Send IRC connected notification after successful recovery
-      if (service === 'irc') {
-        this.sendIRCConnectionNotification('connected');
-      }
+      // The 'connected' notification is sent by the IRC 'registered' handler
     });
 
     this.recoveryManager.on('recoveryFailed', (service, error) => {
@@ -687,44 +704,26 @@ class Bot {
     try {
       logger.info('Reconnecting Discord client...');
       
-      // Destroy existing client if it exists and is connected
-      if (this.discord.ws && this.discord.ws.status !== 5) { // 5 = Disconnected
-        this.discord.destroy();
-      }
-      
+      // Destroy the old client (and its listeners) unconditionally
+      this.discord.removeAllListeners();
+      this.discord.destroy();
+
       // Wait a moment for cleanup
       await new Promise(resolve => setTimeout(resolve, 2000));
-      
-      // Create new Discord client
-      this.discord = new discord.Client({
-        retryLimit: 3,
-        intents: [
-          discord.Intents.FLAGS.GUILDS,
-          discord.Intents.FLAGS.GUILD_MESSAGES,
-          discord.Intents.FLAGS.GUILD_MESSAGE_REACTIONS,
-          discord.Intents.FLAGS.GUILD_MEMBERS, // Required for member cache
-          discord.Intents.FLAGS.MESSAGE_CONTENT // Required for message.content access
-        ],
-        partials: ['MESSAGE']
-      });
-      
-      // Re-attach Discord listeners
+
+      this.discord = Bot.createDiscordClient();
       this.attachDiscordListeners();
-      
-      // Login
-      await this.discord.login(this.discordToken);
-      
-      // Wait for ready state
-      await new Promise((resolve, reject) => {
-        const timeout = setTimeout(() => {
-          reject(new Error('Discord connection timeout'));
-        }, 30000);
-        
+
+      // Subscribe to 'ready' before login: it can fire before login() resolves
+      const ready = new Promise<void>((resolve, reject) => {
+        const timeout = setTimeout(() => reject(new Error('Discord connection timeout')), 30000);
         this.discord.once('ready', () => {
           clearTimeout(timeout);
-          resolve(void 0);
+          resolve();
         });
       });
+      await this.discord.login(this.discordToken);
+      await ready;
 
       // Note: Slash commands persist on Discord's servers, no need to re-register on reconnect
       // They were registered during initial 'ready' event
@@ -804,9 +803,15 @@ class Bot {
           resolve(void 0);
         });
 
-        this.ircClient.once('error', (error) => {
+        // Fail fast on transport loss instead of waiting out the timeout. Protocol error
+        // replies ('error') during registration are not fatal (see attachIRCListeners).
+        this.ircClient.once('netError', (error: unknown) => {
           clearTimeout(timeout);
           reject(error instanceof Error ? error : new Error(String(error)));
+        });
+        this.ircClient.once('abort', () => {
+          clearTimeout(timeout);
+          reject(new Error('IRC connection closed during registration'));
         });
 
         // Explicitly connect with retryCount: 0 (no auto-retry)
@@ -827,6 +832,32 @@ class Bot {
       // Always reset reconnection flag
       this.ircReconnecting = false;
     }
+  }
+
+  /**
+   * Tell the recovery manager a service is alive because protocol traffic arrived. Throttled:
+   * gateway/IRC traffic can be frequent and recordSuccess emits an event each time.
+   */
+  private reportAlive(service: 'discord' | 'irc'): void {
+    const now = Date.now();
+    if (now - this.lastAliveReport[service] < ALIVE_REPORT_INTERVAL_MS) return;
+    this.lastAliveReport[service] = now;
+    this.recoveryManager.recordSuccess(service);
+  }
+
+  /** Discord client with the intents/partials the bridge needs; used at start and on reconnect. */
+  private static createDiscordClient(): discord.Client {
+    return new discord.Client({
+      retryLimit: 3,
+      intents: [
+        Intents.FLAGS.GUILDS,
+        Intents.FLAGS.GUILD_MESSAGES,
+        Intents.FLAGS.GUILD_MESSAGE_REACTIONS,
+        Intents.FLAGS.GUILD_MEMBERS, // Required for member cache (nicknames, avatars)
+        Intents.FLAGS.MESSAGE_CONTENT, // Required for message.content access
+      ],
+      partials: ['MESSAGE'], // Edit/delete events for uncached messages
+    });
   }
 
   /** Map top-level connection config keys onto irc-upd client options. */
@@ -900,75 +931,59 @@ class Bot {
   }
 
   private attachDiscordListeners() {
-    logger.info('[DIAGNOSTIC] attachDiscordListeners() called - attaching event handlers');
-    logger.info(`[DIAGNOSTIC] Attaching listeners to client instance: ${(this.discord as DiscordClientWithInstanceId)._instanceId}`);
-
-    // CRITICAL DIAGNOSTIC: raw event listener to detect MESSAGE_CREATE gateway packets
-    // This determines if Discord is SENDING events vs if Discord.js is EMITTING them
+    // Gateway diagnostics: debug level only (heartbeats and raw packets are very chatty, and
+    // message details must not land in production logs)
     this.discord.on('raw', (packet: DiscordRawPacket) => {
+      this.reportAlive('discord');
       if (packet.t === 'MESSAGE_CREATE') {
-        logger.info(`[RAW] MESSAGE_CREATE gateway packet received from Discord!`);
-        logger.info(`[RAW] Packet channel_id: ${packet.d?.channel_id}, author: ${packet.d?.author?.username}`);
+        logger.debug(`[RAW] MESSAGE_CREATE in channel ${packet.d?.channel_id}`);
       }
     });
 
-    // Debug and warn listeners to verify event emitter health
-    // DIAGNOSTIC: Logging ALL debug events to catch any gateway issues
     this.discord.on('debug', (info: string) => {
-      logger.info(`[DJS DEBUG] ${info}`);
+      logger.debug(`[DJS DEBUG] ${info}`);
     });
 
     this.discord.on('warn', (warning: string) => {
       logger.warn(`[DJS WARN] ${warning}`);
     });
 
-    this.discord.on('ready', async () => {
-      logger.info('Connected to Discord');
-      logger.info(`[DIAGNOSTIC] ready event fired on client instance: ${(this.discord as DiscordClientWithInstanceId)._instanceId}`);
-      
-      // Register slash commands when bot is ready
-      await registerSlashCommands(this);
-      
-      // Record successful connection
-      this.recoveryManager.recordSuccess('discord');
-      
-      // Save uptime start metric
-      if (this.persistence) {
-        await this.persistence.saveMetric('uptime_start', Date.now().toString());
-      }
-      
-      // Initialize status notification channels for all guilds
-      for (const guild of this.discord.guilds.cache.values()) {
-        await this.statusNotifications.initializeChannels(guild);
-      }
-
-      // Reconstruct PM thread mappings from Discord
-      // This allows recovery on new machines without relying on local database
-      await this.reconstructPMThreadsFromDiscord();
+    this.discord.on('ready', () => {
+      void this.onDiscordReady().catch((error) => {
+        logger.error('Error during Discord ready initialisation:', error);
+      });
     });
 
+    // discord.js resumes/reconnects shards by itself; transient 'error' events are logged
+    // only. Recovery is triggered when a shard gives up ('shardDisconnect': it will not
+    // reconnect) or the session is invalidated.
     this.discord.on('error', (error) => {
       logger.error('Received error event from Discord', error);
       this.metrics.recordConnectionError();
-      this.recoveryManager.recordFailure('discord', error);
     });
 
-    this.discord.on('disconnect', () => {
-      logger.warn('Discord client disconnected');
-      this.recoveryManager.recordFailure('discord', new Error('Discord client disconnected'));
+    this.discord.on('shardDisconnect', (event, shardId) => {
+      if (this.shuttingDown) return;
+      logger.warn(`Discord shard ${shardId} disconnected for good (code ${event.code})`);
+      this.recoveryManager.recordFailure('discord', new Error(`Discord shard disconnected (code ${event.code})`));
     });
 
-    this.discord.on('reconnecting', () => {
-      logger.info('Discord client attempting to reconnect');
+    this.discord.on('invalidated', () => {
+      if (this.shuttingDown) return;
+      logger.warn('Discord session invalidated');
+      this.recoveryManager.recordFailure('discord', new Error('Discord session invalidated'));
     });
 
-    this.discord.on('warn', (warning) => {
-      logger.warn('Received warn event from Discord', warning);
+    this.discord.on('shardReconnecting', (shardId) => {
+      logger.info(`Discord shard ${shardId} reconnecting`);
+    });
+
+    this.discord.on('shardResume', () => {
+      this.recoveryManager.recordSuccess('discord');
     });
 
     this.discord.on('messageCreate', (message) => {
-      logger.info(`[EVENT] messageCreate fired on client instance: ${(message.client as DiscordClientWithInstanceId)._instanceId}`);
-      logger.info(`[EVENT] Message details - Channel: ${message.channel.id}, Author: ${message.author.tag}, Content: ${message.content?.substring(0, 50) || '(no content)'}`);
+      logger.debug(`messageCreate in ${message.channel.id} from ${message.author.tag}`);
       // Quick check: is this a PM thread message?
       if (message.channel &&
           typeof message.channel.isThread === 'function' &&
@@ -989,27 +1004,58 @@ class Bot {
     });
     logger.info('[DIAGNOSTIC] messageCreate listener attached');
 
-    // Handle slash command interactions
-    this.discord.on('interactionCreate', async (interaction) => {
-      if (interaction.isCommand()) {
-        await handleSlashCommand(interaction, this);
-      } else if (interaction.isButton()) {
-        await handleButtonInteraction(interaction, this);
+    // Async handlers must not reject into the EventEmitter (unhandled rejections)
+    this.discord.on('interactionCreate', (interaction) => {
+      const handled = interaction.isCommand()
+        ? handleSlashCommand(interaction, this)
+        : interaction.isButton()
+          ? handleButtonInteraction(interaction, this)
+          : Promise.resolve();
+      handled.catch((error) => logger.error('Error handling interaction:', error));
+    });
+
+    this.discord.on('messageUpdate', (oldMessage, newMessage) => {
+      this.messageSync.handleMessageEdit(oldMessage, newMessage)
+        .catch((error) => logger.error('Error relaying message edit:', error));
+    });
+
+    this.discord.on('messageDelete', (message) => {
+      this.messageSync.handleMessageDelete(message)
+        .catch((error) => logger.error('Error relaying message deletion:', error));
+    });
+
+    this.discord.on('messageDeleteBulk', (messages) => {
+      this.messageSync.handleBulkDelete(messages)
+        .catch((error) => logger.error('Error relaying bulk deletion:', error));
+    });
+  }
+
+  /**
+   * One-time work after Discord is ready. Each step is isolated so that, e.g., a slash
+   * command registration failure does not skip PM thread reconstruction.
+   */
+  private async onDiscordReady(): Promise<void> {
+    logger.info('Connected to Discord');
+    this.recoveryManager.recordSuccess('discord');
+
+    const steps: Array<[string, () => Promise<unknown>]> = [
+      ['register slash commands', async () => registerSlashCommands(this)],
+      ['save uptime metric', async () => this.persistence?.saveMetric('uptime_start', Date.now().toString())],
+      ['initialise status notification channels', async () => {
+        for (const guild of this.discord.guilds.cache.values()) {
+          await this.statusNotifications.initializeChannels(guild);
+        }
+      }],
+      // Rebuild PM thread mappings from Discord (works on a new machine without the DB)
+      ['reconstruct PM threads', async () => this.reconstructPMThreadsFromDiscord()],
+    ];
+    for (const [name, step] of steps) {
+      try {
+        await step();
+      } catch (error) {
+        logger.error(`Discord ready: failed to ${name}:`, error);
       }
-    });
-
-    // Handle message edits and deletions
-    this.discord.on('messageUpdate', async (oldMessage, newMessage) => {
-      await this.messageSync.handleMessageEdit(oldMessage, newMessage);
-    });
-
-    this.discord.on('messageDelete', async (message) => {
-      await this.messageSync.handleMessageDelete(message);
-    });
-
-    this.discord.on('messageDeleteBulk', async (messages) => {
-      await this.messageSync.handleBulkDelete(messages);
-    });
+    }
   }
 
   private attachIRCListeners() {
@@ -1027,9 +1073,6 @@ class Bot {
       this.ircRegistered = true;
       this.lastIRCActivity = Date.now();
 
-      // Start health monitoring
-      this.startIRCHealthMonitoring();
-
       // Record successful connection
       this.recoveryManager.recordSuccess('irc');
       this.metrics.recordIRCConnected();
@@ -1040,58 +1083,46 @@ class Bot {
       for (const element of this.autoSendCommands) {
         this.ircClient.send(...element);
       }
-
-      // Schedule periodic cleanup of IRC user data (every 6 hours)
-      setInterval(() => {
-        this.ircUserManager.cleanup();
-      }, 6 * 60 * 60 * 1000);
-
-      // Reset ghost attempt flag on successful registration
-      this.ghostAttempted = false;
     });
 
-    // Handle raw IRC messages for NickServ GHOST recovery
-    // Uses password from ircOptions (same as SASL/server auth)
+    // NickServ GHOST recovery. Each listener set belongs to one IRC connection, so the
+    // "already tried" flag is reset here and nowhere else: a GHOST that fails (wrong
+    // password, nick owned by someone else) must not be retried on every 433, which used to
+    // resend the password to NickServ every few seconds.
+    this.ghostAttempted = false;
+
     this.ircClient.on('raw', (message: { rawCommand: string; args: string[]; nick?: string }) => {
       // Guard against client being destroyed during reconnection
       if (!this.ircClient) return;
+      // Any server traffic (incl. PINGs) proves the link is alive, even in quiet channels
+      this.lastIRCActivity = Date.now();
+      if (this.ircRegistered) this.reportAlive('irc');
 
-      // Handle 433 (ERR_NICKNAMEINUSE) - Nick is already in use
+      // 433 ERR_NICKNAMEINUSE for our configured nick
       const ircPassword = this.ircPassword;
-      if (message.rawCommand === '433' && ircPassword && !this.ghostAttempted) {
-        const desiredNick = this.nickname;
-        const currentNick = message.args[1]; // The nick that's in use
+      if (
+        message.rawCommand === '433' &&
+        this.nickServGhost &&
+        ircPassword &&
+        !this.ghostAttempted &&
+        message.args[1] === this.nickname
+      ) {
+        this.ghostAttempted = true;
+        logger.info(`🔄 Nick "${this.nickname}" is in use, sending NickServ GHOST (once for this connection)`);
+        this.ircClient.say('NickServ', `GHOST ${this.nickname} ${ircPassword}`);
+        // The nick is reclaimed when NickServ confirms (notice handler below); irc-upd's
+        // autoRenick also retries it periodically.
+      }
+    });
 
-        if (currentNick === desiredNick) {
-          logger.info(`🔄 Nick "${desiredNick}" is in use, attempting NickServ GHOST recovery...`);
-          this.ghostAttempted = true;
-
-          // Send GHOST command to NickServ
-          this.ircClient.say('NickServ', `GHOST ${desiredNick} ${ircPassword}`);
-
-          // Wait a moment for GHOST to process, then try to reclaim nick
-          setTimeout(() => {
-            // Guard against client being destroyed during reconnection
-            if (!this.ircClient) {
-              logger.debug('IRC client destroyed, skipping GHOST nick reclaim');
-              return;
-            }
-            logger.info(`🔄 Attempting to reclaim nick "${desiredNick}" after GHOST...`);
-            this.ircClient.send('NICK', desiredNick);
-
-            // Also identify with NickServ
-            setTimeout(() => {
-              // Guard against client being destroyed during reconnection
-              if (!this.ircClient) {
-                logger.debug('IRC client destroyed, skipping NickServ IDENTIFY');
-                return;
-              }
-              const pw = this.ircPassword;
-              if (pw) {
-                this.ircClient.say('NickServ', `IDENTIFY ${pw}`);
-              }
-            }, 2000);
-          }, 3000);
+    // After reclaiming our nick following a GHOST, identify if SASL did not already
+    this.ircClient.on('nick', (oldNick: string, newNick: string) => {
+      if (!this.ircClient || newNick !== this.ircClient.nick) return;
+      if (this.ghostAttempted && newNick === this.nickname && !this.ircConnectionOverrides.sasl) {
+        const pw = this.ircPassword;
+        if (pw) {
+          logger.info(`✅ Reclaimed nick "${newNick}" (was "${oldNick}"), identifying with NickServ`);
+          this.ircClient.say('NickServ', `IDENTIFY ${pw}`);
         }
       }
     });
@@ -1104,17 +1135,15 @@ class Bot {
       this.lastIRCActivity = Date.now();
       this.metrics.updateIRCActivity();
 
-      // Check for NickServ GHOST success messages
       if (author?.toLowerCase() === 'nickserv') {
         const lowerText = text.toLowerCase();
-        if (lowerText.includes('ghost') && (lowerText.includes('killed') || lowerText.includes('disconnected') || lowerText.includes('has been ghosted'))) {
+        if (this.ghostAttempted && lowerText.includes('ghost') && (lowerText.includes('killed') || lowerText.includes('disconnected') || lowerText.includes('has been ghosted'))) {
           logger.info(`✅ NickServ GHOST successful: ${text}`);
-          // Nick should now be available, try to reclaim
-          if (this.ircClient && this.ircClient.nick !== this.nickname) {
+          if (this.ircClient.nick !== this.nickname) {
             this.ircClient.send('NICK', this.nickname);
           }
         } else if (lowerText.includes('you are now identified')) {
-          logger.info(`✅ NickServ identification successful`);
+          logger.info('✅ NickServ identification successful');
         }
       }
 
@@ -1125,8 +1154,9 @@ class Bot {
     });
 
     const handleIRCDisconnect = (reason: string, error?: Error) => {
-      // Only handle the first disconnect event to prevent duplicate reconnections
-      if (disconnectHandled || this.ircReconnecting) {
+      // Only handle the first disconnect event to prevent duplicate reconnections, and
+      // never treat a deliberate shutdown as a failure
+      if (disconnectHandled || this.ircReconnecting || this.shuttingDown) {
         logger.debug(`Ignoring duplicate IRC disconnect event: ${reason}`);
         return;
       }
@@ -1390,11 +1420,29 @@ class Bot {
       }
     });
 
-    if (logger.level === 'debug') {
-      this.discord.on('debug', (message) => {
-        logger.debug('Received debug event from Discord', message);
-      });
-    }
+    // Rejoin bridged channels we get kicked from (after a pause, to avoid kick/rejoin loops
+    // hammering the channel)
+    this.ircClient.on('kick', (channelName: string, nick: string, by: string, reason: string) => {
+      if (!this.ircClient || nick !== this.ircClient.nick) return;
+      const channel = channelName.toLowerCase();
+      if (!this.invertedMapping[channel]) return;
+      logger.warn(`Kicked from ${channelName} by ${by} (${reason}); rejoining in ${KICK_REJOIN_DELAY_MS / 1000}s`);
+      const client = this.ircClient;
+      setTimeout(() => {
+        // Only rejoin on the same connection; a reconnect joins mapped channels anyway
+        if (this.ircClient === client && !this.shuttingDown) {
+          client.join(this.channelJoinTarget(channel));
+        }
+      }, KICK_REJOIN_DELAY_MS).unref?.();
+    });
+  }
+
+  /**
+   * The JOIN argument for a mapped IRC channel: "#chan key" when the mapping value carried a
+   * channel key (e.g. "#irc channelKey"), else just "#chan".
+   */
+  private channelJoinTarget(ircChannel: string): string {
+    return this.channels.find((entry: string) => entry.split(' ')[0].toLowerCase() === ircChannel) ?? ircChannel;
   }
 
   static getDiscordNicknameOnServer(user, guild) {
@@ -2117,6 +2165,9 @@ class Bot {
    * Logs warnings if connection is stale (no activity for > 5 minutes)
    */
   private startIRCHealthMonitoring(): void {
+    // Idempotent: never stack a second supervisor on top of a running one
+    this.stopIRCHealthMonitoring();
+
     // Check IRC connection health every 60 seconds
     this.ircHealthCheckInterval = setInterval(() => {
       void (async () => {
@@ -2127,8 +2178,9 @@ class Bot {
         logger.warn(`⚠️  IRC connection may be stale - no activity for ${Math.round(health.timeSinceActivity / 1000)}s`);
       }
 
-      // AUTO-RECONNECT: If IRC is down and circuit breaker is available, attempt reconnection
-      if (!health.connected) {
+      // AUTO-RECONNECT: If IRC is down and circuit breaker is available, attempt reconnection.
+      // Skipped while the IRC client is still being set up for the first time.
+      if (!health.connected && this.ircClient && !this.shuttingDown) {
         const isServiceAvailable = this.recoveryManager.isServiceAvailable('irc');
 
         if (isServiceAvailable && !this.ircReconnecting) {

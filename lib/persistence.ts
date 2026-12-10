@@ -671,6 +671,8 @@ export class PersistenceService {
   }
 
   async close(): Promise<void> {
+    // Nothing to close if initialize() never ran (e.g. shutdown during startup)
+    if (!this.db) return;
     return new Promise((resolve) => {
       this.db.close((err) => {
         if (err) {

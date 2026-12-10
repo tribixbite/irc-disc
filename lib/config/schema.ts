@@ -135,7 +135,8 @@ const recoverySchema = z.object({
   jitterRange: z.number().min(0).max(1).default(0.2),
   healthCheckInterval: z.number().int().positive().default(30000),
   circuitBreakerThreshold: z.number().int().positive().default(3),
-  circuitBreakerTimeout: z.number().int().positive().default(300000)
+  circuitBreakerTimeout: z.number().int().positive().default(300000),
+  attemptTimeout: z.number().int().positive().default(45000)
 }).optional();
 
 // Metrics HTTP server. Loopback-only unless `host` says otherwise; `token` (or the
@@ -201,6 +202,8 @@ export const configSchema = z.object({
   metrics: metricsSchema,
   mentions: mentionsSchema,
   pmThreadCacheSize: z.number().int().positive().optional(),
+  /** Set false to never send NickServ GHOST when the configured nick is taken */
+  nickServGhost: z.boolean().optional(),
 
   // Older key names, still honoured by the bot
   rateLimitConfig: z.object(rateLimitingFields).partial().optional(),
