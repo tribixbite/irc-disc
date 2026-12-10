@@ -1622,13 +1622,13 @@ class Bot {
         // Mark Discord as active (message sent to IRC)
         this.recoveryManager.recordSuccess('discord');
 
-        // Record command message for edit/delete tracking
+        // Record for edit/delete relay (raw parsed text, compared against later edits)
         this.messageSync.recordMessage(message.id, ircChannel, text, nickname);
       } else {
         if (text !== '') {
           // Convert formatting
 
-          text = text.replace('\r\n', '\n').replace('\r', '\n');
+          text = text.replace(/\r\n?/g, '\n');
           const sentences = text.split('\n');
 
           for (const orig of sentences) {
@@ -1638,11 +1638,13 @@ class Bot {
               sentence = Bot.substitutePattern(this.formatIRCText, patternMap);
               logger.debug('Sending message to IRC', ircChannel, sentence);
               this.ircClient.say(ircChannel, sentence);
-              
-              // Record each sentence for edit/delete tracking
-              this.messageSync.recordMessage(message.id, ircChannel, sentence, nickname);
             }
           }
+
+          // Record the whole message once, as parsed text: edits are compared against it
+          // (recording formatted per-line output made every link-embed update look like an
+          // edit, and kept only the last line of multi-line messages).
+          this.messageSync.recordMessage(message.id, ircChannel, text, nickname);
           
           // Record metrics for the whole message (not per sentence)
           if (sentences.some(s => formatFromDiscordToIRC(s))) {
@@ -1688,9 +1690,11 @@ class Bot {
             
             // Record attachment metrics
             this.metrics.recordAttachment();
-            
-            // Record attachment URL for edit/delete tracking
-            this.messageSync.recordMessage(message.id, ircChannel, urlMessage, nickname);
+
+            // Attachment-only messages are tracked so a deletion can still be relayed
+            if (text === '') {
+              this.messageSync.recordMessage(message.id, ircChannel, `[attachment] ${attachmentURL}`, nickname);
+            }
           }
         }
       }

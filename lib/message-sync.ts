@@ -5,9 +5,18 @@ import Bot from './bot';
 export interface MessageRecord {
   discordMessageId: string;
   ircChannel: string;
+  /**
+   * The message as relayed, in parsed (pre-IRC-formatting) form: the value later edits are
+   * compared against. Named ircMessage for compatibility with persisted history.
+   */
   ircMessage: string;
   timestamp: number;
   author: string;
+}
+
+/** Collapse a multi-line message onto one IRC line for edit/delete notices. */
+function singleLine(text: string): string {
+  return text.replace(/\s*\n\s*/g, ' ').trim();
 }
 
 export class MessageSynchronizer {
@@ -98,17 +107,16 @@ export class MessageSynchronizer {
         return;
       }
 
-      // Check if content actually changed
+      // Discord also emits updates when it resolves link embeds; only text changes count
       if (formattedContent === messageRecord.ircMessage) {
         logger.debug(`No content change detected for message ${fullMessage.id}`);
         return;
       }
 
       // Send edit notification to IRC
-      const editNotification = `[EDIT] ${messageRecord.author}: ${formattedContent} (was: ${messageRecord.ircMessage})`;
+      const editNotification = `[EDIT] ${messageRecord.author}: ${singleLine(formattedContent)} (was: ${singleLine(messageRecord.ircMessage)})`;
 
-      // Use the same sending mechanism as regular messages
-      if (this.bot.ircClient && this.bot.ircClient.readyState === 'open') {
+      if (this.bot.isIRCConnected()) {
         try {
           this.bot.ircClient.say(messageRecord.ircChannel, editNotification);
           logger.info(`Sent edit notification to ${messageRecord.ircChannel}: ${messageRecord.author} edited message`);
@@ -162,9 +170,9 @@ export class MessageSynchronizer {
       }
 
       // Send deletion notification to IRC
-      const deleteNotification = `[DELETED] ${messageRecord.author} deleted: ${messageRecord.ircMessage}`;
+      const deleteNotification = `[DELETED] ${messageRecord.author} deleted: ${singleLine(messageRecord.ircMessage)}`;
 
-      if (this.bot.ircClient && this.bot.ircClient.readyState === 'open') {
+      if (this.bot.isIRCConnected()) {
         try {
           this.bot.ircClient.say(messageRecord.ircChannel, deleteNotification);
           logger.info(`Sent delete notification to ${messageRecord.ircChannel}: ${messageRecord.author} deleted message`);
@@ -219,7 +227,7 @@ export class MessageSynchronizer {
       for (const channel of channels) {
         const bulkNotification = `[BULK DELETE] ${relevantMessages} messages were deleted from Discord`;
 
-        if (this.bot.ircClient && this.bot.ircClient.readyState === 'open') {
+        if (this.bot.isIRCConnected()) {
           try {
             this.bot.ircClient.say(channel, bulkNotification);
             logger.info(`Sent bulk delete notification to ${channel}: ${relevantMessages} messages`);
