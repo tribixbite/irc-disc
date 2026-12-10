@@ -7,6 +7,64 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+Full audit of 1.3.9. Upgrading notes: S3 credential key moves from the database to
+`<dbPath>.key` automatically; slash commands are removed from guilds that are not bridged;
+the metrics server now binds to 127.0.0.1 unless `metrics.host` is set; Node >= 22.
+
+### Security
+- PM threads: only bot-created threads under the configured PM channel are bridged, and
+  only to a valid single nick. Previously any thread named `PM: <target>` in any channel
+  sent messages to that target as the bot (e.g. `PM: NickServ`).
+- Slash commands are registered and honoured only in guilds that contain a bridged
+  channel; global registrations from older versions are removed.
+- `/irc-dms` requires administrator permission.
+- The S3 credential encryption key is no longer stored in the database next to the
+  ciphertext; `/s3 config set` can no longer replace the global key and no longer shows it.
+- Metrics server: loopback by default, optional bearer token, no wildcard CORS, no user
+  identities in `/metrics/detailed`.
+- Join/part/quit and status notices are sent with mentions disabled.
+- `npm audit --omit=dev`: 38 -> 1 (install-time `tar` only); sqlite3 6.
+
+### Fixed
+- IRC protocol error replies (401/404/482, CAP NAK) no longer tear down a healthy connection.
+- IRC reconnects even if the server was unreachable at startup; one supervisor instead of
+  intervals stacked on every registration.
+- NickServ GHOST runs once per connection and IDENTIFY is sent only after the nick is
+  reclaimed (a failed GHOST used to resend the password every few seconds).
+- Rejoin bridged channels after a kick.
+- Discord: recovery on `shardDisconnect`/`invalidated` instead of destroying the client
+  on every transient `error`.
+- Edit/delete relay works (it never ran) without spamming `[EDIT]` for link embeds.
+- Unmapped channels no longer get "IRC is down" replies or count toward rate limits.
+- IRC connection notifications are delivered; joins before NAMES no longer throw.
+- Documented config (`rateLimiting`, `metrics`, `mentions`, top-level `password`/`sasl`/
+  `port`/`secure`, `logLevel`, `LOG_LEVEL`) now reaches the bot; unknown keys are warned
+  about instead of silently dropped.
+- Persisted metrics are restored on start; bun and node backends share one schema.
+- S3: buckets with ACLs disabled work, test objects are cleaned up, failed downloads are
+  not uploaded, no timer leak per slash command.
+- PM thread creation is serialised per nick (no duplicate threads).
+
+### Changed
+- Package ships only `dist/lib` with type declarations; `bun` is no longer an optional
+  dependency. CI runs on Node 22/24; publishing uses npm trusted publishing with provenance.
+- Docker/Railway/nixpacks start the CLI (`start:server` no longer exists).
+
+## [1.3.9] - 2025-12-13
+
+### Fixed
+- `.npmignore` excludes database and development files from the package.
+
+## [1.3.8] - 2025-12-08
+
+### Added
+- PM thread mappings are rebuilt from Discord on startup; `/irc-dms` lists PM threads.
+- NickServ GHOST recovery when the configured nick is in use.
+
+### Fixed
+- Auto-reconnect when IRC goes silent for more than 2 minutes; duplicate connections on
+  reconnect; null guards in IRC handlers; the process no longer exits on uncaught errors.
+
 ## [1.3.0] - 2025-11-25
 
 ### Added

@@ -17,27 +17,32 @@ This is a Discord-IRC bridge bot that connects Discord and IRC channels by sendi
 ## Development Commands
 
 ```bash
-# Install dependencies
-npm install
-
-# Build TypeScript to JavaScript
-npm run build
-
-# Run the bot (after building)
+npm ci                 # install (package-lock.json is authoritative; CI uses npm ci)
+npm run typecheck      # tsc --noEmit over lib + test (tsconfig.json)
+npm run lint           # eslint (typed rules)
+npm test               # vitest (vitest.config.ts + test/setup.ts)
+npm run build          # clean dist/, compile lib/ -> dist/lib with .d.ts (tsconfig.build.json)
 npm start -- --config /path/to/config.json
-
-# Development workflow
-npm run build && npm start -- --config test/fixtures/test-config.json
-
-# Code quality
-npm run lint        # ESLint with TypeScript rules
-npm run format      # Prettier formatting
-
-# Testing
-npm test           # Run all tests with Vitest
-npm run test:watch # Watch mode for tests
-npm run coverage   # Test coverage report
 ```
+
+On Termux the `node_modules/.bin` shims fail (`/usr/bin/env` does not exist), so run the
+tools directly: `node node_modules/typescript/bin/tsc --noEmit`,
+`node node_modules/eslint/bin/eslint.js .`, `node node_modules/vitest/vitest.mjs run`.
+`npm install`/`npm pack` need `--ignore-scripts` here (the `prepare` build calls `tsc`).
+
+## Build and test gotchas
+
+- Never commit compiled `.js` next to `lib/*.ts` (ignored via `lib/**/*.js`): Vite resolves
+  `.js` before `.ts`, so tests silently run the stale JS. This happened until 2026-12.
+- `test/setup.ts` strips `DISCORD_*`/`IRC_*`/`S3_*`/`AWS_*` env vars (the CLI merges them
+  into config; assertion diffs once printed a live token) and sets
+  `IRC_DISC_DB_PATH=:memory:` so tests never open `./discord-irc.db`.
+- The zod config schema is `.loose()`: any option `Bot` reads must be added to
+  `lib/config/schema.ts`, otherwise it is only reported as an unknown key.
+- irc-upd emits `'error'` for protocol error replies on a healthy connection; transport
+  loss is `netError`/`abort` (retryCount is 0). Don't treat `'error'` as a disconnect.
+- Runtime persistence is selected in `lib/persistence-wrapper.ts` (bun:sqlite under Bun,
+  sqlite3 otherwise); both backends must keep the same schema and return types.
 
 ## Configuration Structure
 
