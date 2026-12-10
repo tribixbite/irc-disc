@@ -32,8 +32,8 @@ vi.mock('../lib/logger', () => ({
 }));
 
 describe('S3Uploader Integration', () => {
-  let S3Uploader: any;
-  let uploader: any;
+  let S3Uploader: typeof import('../lib/s3-uploader').S3Uploader;
+  let uploader: InstanceType<typeof S3Uploader>;
 
   const mockConfig = {
     region: 'us-east-1',

@@ -17,7 +17,7 @@ interface TestCommandData {
 
 describe('Slash Commands', () => {
   it('should export correct number of commands', () => {
-    expect(slashCommands).toHaveLength(17);
+    expect(slashCommands).toHaveLength(18);
   });
 
   it('should have proper command data structure', () => {
@@ -66,7 +66,7 @@ describe('Slash Commands', () => {
     const shareCommand = data.options!.find((opt) => opt.name === 'share');
     expect(shareCommand).toBeDefined();
     expect(shareCommand!.type).toBe('SUB_COMMAND');
-    expect(shareCommand!.options).toHaveLength(4); // file, channel, message, folder
+    expect(shareCommand!.options).toHaveLength(5); // file, channel, message, folder, name
 
     // Check status subcommand
     const statusSubcommand = data.options!.find((opt) => opt.name === 'status');

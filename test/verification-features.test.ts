@@ -86,10 +86,10 @@ describe('Feature Verification Suite', () => {
         };
         const uploader = new S3Uploader(config);
         
-        expect(uploader.uploadFile).toBeDefined();
-        expect(uploader.generateSignedUrl).toBeDefined();
-        expect(uploader.listObjects).toBeDefined();
-        expect(uploader.deleteObject).toBeDefined();
+        expect(typeof uploader.uploadFile).toBe('function');
+        expect(typeof uploader.generateSignedUrl).toBe('function');
+        expect(typeof uploader.listObjects).toBe('function');
+        expect(typeof uploader.deleteObject).toBe('function');
     });
   });
 });

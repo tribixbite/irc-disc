@@ -1,4 +1,6 @@
-import sqlite3 from 'sqlite3';
+// Type-only import: the sqlite3 native addon is loaded lazily in initialize() so this module
+// can be imported (e.g. by persistence-wrapper.ts) under Bun, which uses bun:sqlite instead.
+import type sqlite3 from 'sqlite3';
 import crypto from 'crypto';
 import { logger } from './logger';
 
@@ -132,8 +134,9 @@ export class PersistenceService {
   }
 
   async initialize(): Promise<void> {
+    const { default: sqlite } = await import('sqlite3');
     return new Promise((resolve, reject) => {
-      this.db = new sqlite3.Database(this.dbPath, (err) => {
+      this.db = new sqlite.Database(this.dbPath, (err) => {
         if (err) {
           logger.error('Failed to open database:', err);
           reject(err);
@@ -300,7 +303,7 @@ export class PersistenceService {
       if (migrations.length > 0) {
         logger.info(`S3 table migration completed: ${migrations.length} columns added`);
       }
-    } catch (error) {
+    } catch {
       // If table doesn't exist yet, that's fine - it will be created with all columns
       logger.debug('S3 migration check skipped (table may not exist yet)');
     }

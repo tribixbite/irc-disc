@@ -33,6 +33,9 @@ describe('Bot', async () => {
     await bot.connect();
     // Wait for setImmediate callback that initializes IRC client
     await new Promise(resolve => setImmediate(resolve));
+    // sendToIRC drops messages until IRC is registered (see Bot.isIRCConnected), so
+    // simulate the server's registration reply as a real connection would.
+    bot.ircClient.emit('registered', { args: [conf.nickname] });
     // Clear mock calls from bot.connect() so tests can check for their specific calls
     vi.clearAllMocks();
   };

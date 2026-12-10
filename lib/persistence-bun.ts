@@ -230,7 +230,7 @@ export class PersistenceService {
       if (migrations.length > 0) {
         logger.info(`S3 table migration completed: ${migrations.length} columns added`);
       }
-    } catch (error) {
+    } catch {
       // If table doesn't exist yet, that's fine - it will be created with all columns
       logger.debug('S3 migration check skipped (table may not exist yet)');
     }
@@ -377,7 +377,6 @@ export class PersistenceService {
    * Save the S3 encryption key to database
    * This key is used to encrypt/decrypt S3 credentials
    */
-  // eslint-disable-next-line @typescript-eslint/require-await
   async saveEncryptionKey(key: string): Promise<void> {
     await this.saveMetric('s3_encryption_key', key);
     logger.info('S3 encryption key saved to database');
@@ -387,7 +386,6 @@ export class PersistenceService {
    * Get the S3 encryption key from database
    * Returns null if not found
    */
-  // eslint-disable-next-line @typescript-eslint/require-await
   async getEncryptionKey(): Promise<string | null> {
     const key = await this.getMetric('s3_encryption_key');
     if (key) {

@@ -46,3 +46,9 @@ config.json
 *.db
 *.db-shm
 *.db-wal
+
+# Compiled output must never sit beside sources (vitest resolves .js before .ts)
+lib/**/*.js
+
+# Local MCP tooling config
+.mcp.json

@@ -5,8 +5,8 @@ import tseslint from 'typescript-eslint';
 import { defineConfig, globalIgnores } from "eslint/config";
 
 export default [
-  globalIgnores(['dist/**/*.js', 'eslint.config.js']),
-  { files: ['{lib,test}/**/*.{js,mjs,cjs,ts}'], ignores: ['fixtures/**/*.js'] },
+  globalIgnores(['dist/**', 'docs/**', 'coverage/**', 'eslint.config.mjs', 'vitest.config.ts']),
+  { files: ['{lib,test}/**/*.{js,mjs,cjs,ts}'], ignores: ['test/fixtures/**/*.js'] },
   { languageOptions: { globals: globals.node } },
   pluginJs.configs.recommended,
   ...tseslint.configs.recommended,
@@ -50,12 +50,5 @@ export default [
   {
     files: ['test/**/*.ts'],
     ...pluginVitest.configs.recommended,
-  },
-  {
-    // Allow require() in CommonJS files and runtime conditional loaders
-    files: ['lib/**/*.js', 'lib/persistence-factory.ts'],
-    rules: {
-      '@typescript-eslint/no-require-imports': 'off',
-    },
   },
 ];

@@ -10,6 +10,7 @@ import {
   MessageActionRow,
   MessageButton
 } from 'discord.js';
+import { randomBytes } from 'node:crypto';
 import { logger } from './logger';
 import Bot from './bot';
 import { S3Uploader } from './s3-uploader';
@@ -1153,7 +1154,7 @@ async function handleS3ConfigCommands(interaction: CommandInteraction, bot: Bot,
           encryptionKey = envKey;
         } else {
           // Generate a new encryption key
-          encryptionKey = require('crypto').randomBytes(32).toString('hex');
+          encryptionKey = randomBytes(32).toString('hex');
           keyWasGenerated = true;
           // Set it in the current process environment for this session
           process.env.S3_CONFIG_ENCRYPTION_KEY = encryptionKey;
@@ -3474,9 +3475,20 @@ export const dmsCommand: SlashCommand = {
   data: {
     name: 'irc-dms',
     description: 'List all active IRC private message threads',
+    // Lists every IRC nick the bridge has private conversations with: admin-only like the
+    // other management commands.
+    defaultMemberPermissions: Permissions.FLAGS.ADMINISTRATOR,
   },
 
   async execute(interaction: CommandInteraction, bot: Bot) {
+    if (!hasAdminPermission(interaction)) {
+      await interaction.reply({
+        content: '❌ You need administrator permissions to use this command.',
+        ephemeral: true
+      });
+      return;
+    }
+
     await interaction.deferReply({ ephemeral: true });
 
     try {
@@ -3488,7 +3500,7 @@ export const dmsCommand: SlashCommand = {
         .setTimestamp();
 
       if (threads.length === 0) {
-        embed.setDescription('No IRC DM threads found.\n\nTo start a DM with an IRC user, use `/irc-dm nick:username message:Hello!`');
+        embed.setDescription('No IRC DM threads found.\n\nTo start a DM with an IRC user, use `/pm nickname:username message:Hello!`');
       } else {
         // Format each thread with relative time
         const formatRelativeTime = (date: Date): string => {

@@ -35,7 +35,7 @@ import { logger } from './logger';
 import { validateChannelMapping } from './validators';
 import { formatFromDiscordToIRC, formatFromIRCToDiscord } from './formatting';
 // Use runtime-conditional persistence (Bun.Database for Bun, sqlite3 for Node)
-import { PersistenceService } from './persistence-wrapper.js';
+import { PersistenceService } from './persistence-wrapper';
 import { registerSlashCommands, handleSlashCommand, handleButtonInteraction } from './slash-commands';
 import { MessageSynchronizer } from './message-sync';
 import { MetricsCollector } from './metrics';
@@ -46,6 +46,20 @@ import { MentionDetector, MentionConfig } from './mention-detector';
 import { StatusNotificationManager } from './status-notifications';
 import { IRCUserManager } from './irc-user-manager';
 import { RateLimiter, RateLimitConfig } from './rate-limiter';
+
+/** Discord API error code for "Unknown Channel" (channel or thread was deleted). */
+const DISCORD_UNKNOWN_CHANNEL = 10003;
+
+/**
+ * True when a Discord API error definitively means a channel/thread no longer exists, as
+ * opposed to a transient failure (5xx, rate limit, network) that should be retried later.
+ */
+function isUnknownChannelError(error: unknown): boolean {
+  return (
+    error instanceof discord.DiscordAPIError &&
+    (error.code === DISCORD_UNKNOWN_CHANNEL || error.httpStatus === 404)
+  );
+}
 
 // CRITICAL DIAGNOSTIC: Catch all unhandled promise rejections
 // A silent rejection could put the process in a zombie state
@@ -199,8 +213,9 @@ class Bot {
     this.ircOptions = options.ircOptions;
     
     // Initialize persistence service with configurable cleanup thresholds
+    // dbPath precedence: config option > IRC_DISC_DB_PATH env > backend default (./discord-irc.db)
     this.persistence = new PersistenceService(
-      options.dbPath as string,
+      (options.dbPath as string | undefined) ?? process.env.IRC_DISC_DB_PATH,
       options.dbCleanupPMThreadDays as number | undefined,
       options.dbCleanupChannelUsersDays as number | undefined
     );
@@ -2309,8 +2324,10 @@ class Bot {
           return cachedThread;
         }
       } catch (error) {
+        // Only a definitive "Unknown Channel" means the thread is gone; a transient API or
+        // network failure must not drop the mapping (that would spawn a duplicate thread).
+        if (!isUnknownChannelError(error)) throw error;
         logger.debug(`Cached thread ${cachedThreadId} not found, will search in persistence`);
-        // Thread was deleted - clean up cache
         this.pmThreads.delete(ircNick.toLowerCase());
       }
     }
@@ -2336,6 +2353,7 @@ class Bot {
           return thread;
         }
       } catch (error) {
+        if (!isUnknownChannelError(error)) throw error;
         logger.debug(`Persisted thread ${persistedThread.threadId} not found, will try to create new one`);
         // Thread was deleted - clean up persistence
         await this.persistence.deletePMThread(ircNick);
