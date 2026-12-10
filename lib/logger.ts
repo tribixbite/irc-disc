@@ -17,7 +17,9 @@ function formatter(info) {
 
 export const logger = winston.createLogger({
   transports: [new winston.transports.Console()],
-  level: process.env.NODE_ENV === 'development' ? 'debug' : 'info',
+  // LOG_LEVEL env wins; otherwise debug in development. The CLI may then apply the
+  // config file's `logLevel` (see cli.ts).
+  level: process.env.LOG_LEVEL || (process.env.NODE_ENV === 'development' ? 'debug' : 'info'),
   format: format.combine(
     format.colorize(),
     format.timestamp(),

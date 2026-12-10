@@ -1,17 +1,14 @@
 #!/usr/bin/env node
 
 import fs from 'node:fs';
-import { resolve, join } from 'node:path';
+import { resolve } from 'node:path';
 import stripJsonComments from 'strip-json-comments';
 import * as helpers from './helpers';
 import { logger } from './logger';
-import { validateConfig } from './config/schema';
+import { validateConfig, unknownConfigKeys } from './config/schema';
+import { readPackageVersion } from './version';
 import { ZodError } from 'zod';
 
-// Load package.json for version info
-const packageJson: { version: string } = JSON.parse(
-  fs.readFileSync(join(__dirname, '../package.json'), 'utf8')
-);
 
 // Global error handlers for production stability
 // CRITICAL: Do NOT exit on errors - bridge bot must maintain 24/7 connectivity
@@ -117,8 +114,8 @@ function applyEnvironmentOverrides(config: unknown): unknown {
 
 export async function run(): Promise<void> {
   // Print version and logging info
-  logger.info(`irc-disc v${packageJson.version}`);
-  logger.info(`Log level: ${logger.level} (set NODE_ENV=development for debug logs)`);
+  logger.info(`irc-disc v${readPackageVersion()}`);
+  logger.info(`Log level: ${logger.level} (set LOG_LEVEL or the logLevel config key to change)`);
 
   const args = process.argv.slice(2);
   let configPath = 'config.json'; // Default to config.json in cwd
@@ -192,6 +189,12 @@ export async function run(): Promise<void> {
   try {
     const validatedConfig = validateConfig(config);
     logger.info('Configuration validated successfully');
+    for (const key of unknownConfigKeys(config)) {
+      logger.warn(`Unknown config key "${key}" is ignored (check spelling against the README)`);
+    }
+    if (validatedConfig.logLevel && !process.env.LOG_LEVEL) {
+      logger.level = validatedConfig.logLevel;
+    }
     const bot = await helpers.createBot(validatedConfig as Record<string, unknown>);
 
     // Graceful shutdown handlers

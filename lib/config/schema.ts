@@ -85,21 +85,26 @@ const statusNotificationSchema = z.object({
   ircReconnectingMessage: z.string().default('🔄 **IRC Reconnecting** - Attempting reconnection (attempt {attempt}/{maxAttempts})')
 }).optional();
 
-// S3 configuration
+// S3 configuration for bridged attachments (per-guild /s3 configs live in the database).
+// `endpoint` is only needed for S3-compatible services; AWS S3 itself needs none.
 const s3Schema = z.object({
   enabled: z.boolean().default(false),
   endpoint: z.string().url().refine(
     isLikelySafeUrl,
     { message: 'S3 endpoint must be a public URL (not localhost or private IP)' }
-  ),
+  ).optional(),
   bucket: z.string().min(1),
   accessKeyId: z.string().min(1),
   secretAccessKey: z.string().min(1),
-  region: z.string().default('us-east-1')
+  region: z.string().default('us-east-1'),
+  forcePathStyle: z.boolean().optional(),
+  publicUrlBase: z.string().url().optional(),
+  keyPrefix: z.string().optional(),
+  signedUrlExpiry: z.number().int().positive().optional()
 }).optional();
 
 // Rate limiting configuration
-const rateLimitingSchema = z.object({
+const rateLimitingFields = {
   enabled: z.boolean().default(true),
   maxMessagesPerMinute: z.number().int().positive().default(20),
   maxMessagesPerHour: z.number().int().positive().default(300),
@@ -109,12 +114,15 @@ const rateLimitingSchema = z.object({
   burstWindow: z.number().int().positive().default(10000),
   spamCooldownMinutes: z.number().int().positive().default(5),
   rateLimitCooldownSeconds: z.number().int().positive().default(30)
-}).optional();
+};
+const rateLimitingSchema = z.object(rateLimitingFields).optional();
 
 // Private messages configuration
 const privateMessagesSchema = z.object({
   enabled: z.boolean().default(false),
   channelId: z.string().optional(),
+  /** Older name for channelId */
+  channel: z.string().optional(),
   threadPrefix: z.string().default('PM: '),
   autoArchive: z.number().int().positive().default(60)
 }).optional();
@@ -130,11 +138,24 @@ const recoverySchema = z.object({
   circuitBreakerTimeout: z.number().int().positive().default(300000)
 }).optional();
 
-// Metrics configuration
+// Metrics HTTP server. Loopback-only unless `host` says otherwise; `token` (or the
+// METRICS_TOKEN env var) requires `Authorization: Bearer <token>` on all but /health.
 const metricsSchema = z.object({
   enabled: z.boolean().default(false),
   port: z.number().int().positive().default(3001),
-  path: z.string().default('/metrics')
+  host: z.string().min(1).default('127.0.0.1'),
+  token: z.string().min(16).optional()
+}).optional();
+
+// IRC -> Discord mention detection (MentionDetector)
+const mentionsSchema = z.object({
+  enabled: z.boolean().optional(),
+  caseSensitive: z.boolean().optional(),
+  requireWordBoundary: z.boolean().optional(),
+  allowPartialMatches: z.boolean().optional(),
+  maxLength: z.number().int().positive().optional(),
+  excludePrefixes: z.array(z.string()).optional(),
+  excludeSuffixes: z.array(z.string()).optional()
 }).optional();
 
 // Main configuration schema
@@ -178,6 +199,13 @@ export const configSchema = z.object({
   privateMessages: privateMessagesSchema,
   recovery: recoverySchema,
   metrics: metricsSchema,
+  mentions: mentionsSchema,
+  pmThreadCacheSize: z.number().int().positive().optional(),
+
+  // Older key names, still honoured by the bot
+  rateLimitConfig: z.object(rateLimitingFields).partial().optional(),
+  metricsPort: z.number().int().positive().optional(),
+
   webhooks: z.record(
     z.string(),
     z.string().url()
@@ -209,7 +237,9 @@ export const configSchema = z.object({
 
   // Logging
   logLevel: z.enum(['error', 'warn', 'info', 'debug']).optional()
-});
+// Unknown keys are kept (and reported by unknownConfigKeys) rather than silently stripped:
+// stripping is how options the bot reads used to vanish between the config file and Bot.
+}).loose();
 
 // Export the inferred TypeScript type
 export type BotConfig = z.infer<typeof configSchema>;
@@ -222,4 +252,11 @@ export type BotConfig = z.infer<typeof configSchema>;
  */
 export function validateConfig(rawConfig: unknown): BotConfig {
   return configSchema.parse(rawConfig);
+}
+
+/** Top-level keys of a raw config that the schema does not know (likely typos). */
+export function unknownConfigKeys(rawConfig: unknown): string[] {
+  if (!rawConfig || typeof rawConfig !== 'object') return [];
+  const known = new Set(Object.keys(configSchema.shape));
+  return Object.keys(rawConfig).filter((key) => !known.has(key));
 }

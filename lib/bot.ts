@@ -51,6 +51,10 @@ import { S3KeyStore, keyFilePathFor } from './s3-key-store';
 /** Database file used when neither the dbPath option nor IRC_DISC_DB_PATH is set. */
 const DEFAULT_DB_PATH = './discord-irc.db';
 
+/** Metrics HTTP server defaults: loopback only unless the operator opts in to exposure. */
+const DEFAULT_METRICS_PORT = 3001;
+const DEFAULT_METRICS_HOST = '127.0.0.1';
+
 /** Shape of an irc-upd parsed protocol message, as passed to its 'error' event. */
 interface IrcProtocolMessage {
   command?: string;
@@ -147,6 +151,12 @@ class Bot {
   server;
   nickname;
   ircOptions;
+  /**
+   * Connection settings given at the top level of the config (port, secure, password,
+   * sasl). They take precedence over the same keys in ircOptions, so the IRC_PASSWORD /
+   * IRC_SASL_* environment overrides applied by the CLI actually reach irc-upd.
+   */
+  ircConnectionOverrides: Record<string, unknown>;
   discordToken;
   commandCharacters: string[];
   ircNickColor;
@@ -248,7 +258,8 @@ class Bot {
     this.server = options.server;
     this.nickname = options.nickname;
     this.ircOptions = options.ircOptions;
-    
+    this.ircConnectionOverrides = Bot.connectionOverridesFrom(options);
+
     // Initialize persistence service with configurable cleanup thresholds
     // dbPath precedence: config option > IRC_DISC_DB_PATH env > ./discord-irc.db
     const dbPath = (options.dbPath as string | undefined) ?? process.env.IRC_DISC_DB_PATH ?? DEFAULT_DB_PATH;
@@ -353,13 +364,21 @@ class Bot {
     }
 
     // Initialize rate limiter for message spam protection
-    const rateLimitConfig: Partial<RateLimitConfig> = options.rateLimitConfig || {};
+    // `rateLimiting` is the documented key; `rateLimitConfig` is accepted for older configs
+    const rateLimitConfig: Partial<RateLimitConfig> = options.rateLimiting || options.rateLimitConfig || {};
     this.rateLimiter = new RateLimiter(rateLimitConfig);
 
-    // Initialize metrics HTTP server (optional, disabled by default)
-    const metricsPort = options.metricsPort as number;
-    if (metricsPort) {
-      this.metricsServer = new MetricsServer(this.metrics, metricsPort);
+    // Initialize metrics HTTP server (optional, disabled by default). Documented config is
+    // `metrics: { enabled, port, host }`; a bare `metricsPort` is accepted for older configs.
+    const metricsOptions = (options.metrics ?? {}) as { enabled?: boolean; port?: number; host?: string; token?: string };
+    const legacyMetricsPort = options.metricsPort as number | undefined;
+    if (metricsOptions.enabled || legacyMetricsPort) {
+      this.metricsServer = new MetricsServer(
+        this.metrics,
+        metricsOptions.port ?? legacyMetricsPort ?? DEFAULT_METRICS_PORT,
+        metricsOptions.host ?? DEFAULT_METRICS_HOST,
+        metricsOptions.token ?? process.env.METRICS_TOKEN,
+      );
     }
     
     // Initialize error recovery manager
@@ -508,31 +527,6 @@ class Bot {
       };
     }
 
-    const ircOptions = {
-      // Spread config first so our critical fixes can override it
-      ...this.ircOptions,
-      userName: this.nickname,
-      realName: this.nickname,
-      channels: this.channels,
-      floodProtection: true,
-      floodProtectionDelay: 500,
-      retryCount: 0, // CRITICAL FIX: Disable auto-retry, let RecoveryManager handle reconnection with DNS workaround
-      autoRenick: true,
-      autoConnect: false, // CRITICAL FIX: Must come AFTER spread to override any config setting
-    };
-
-    // default encoding to UTF-8 so messages to Discord aren't corrupted
-    if (!Object.prototype.hasOwnProperty.call(ircOptions, 'encoding')) {
-      if (irc.canConvertEncoding()) {
-        ircOptions.encoding = 'utf-8';
-      } else {
-        logger.warn(
-          'Cannot convert message encoding; you may encounter corrupted characters with non-English text.\n' +
-            'For information on how to fix this, please see: https://github.com/Throne3d/node-irc#character-set-detection',
-        );
-      }
-    }
-
     // CRITICAL FIX: Defer IRC initialization to next event loop tick
     // The IRC client constructor blocks the event loop synchronously,
     // starving Discord.js and preventing message events. setImmediate()
@@ -547,15 +541,7 @@ class Bot {
         // Shell commands (nc, ping, getent) work fine, so we leverage them
         const ircServerAddress = await this.resolveViaGetent(this.server);
 
-        // If using secure connection, provide SNI for TLS certificate validation
-        const enhancedOptions = {
-          ...ircOptions,
-          secure: ircOptions.secure ? {
-            servername: this.server // Required for SNI when connecting to IP address
-          } : false
-        };
-
-        this.ircClient = new irc.Client(ircServerAddress, this.nickname, enhancedOptions);
+        this.ircClient = new irc.Client(ircServerAddress, this.nickname, this.buildIrcClientOptions());
 
         // Initialize IRC user manager
         this.ircUserManager = new IRCUserManager(this.ircClient, {
@@ -569,7 +555,7 @@ class Bot {
         // Connect to IRC (autoConnect: false means we must connect manually)
         // retryCount is 0 to disable auto-retry - RecoveryManager handles reconnection
         logger.info(`Connecting to IRC server: ${ircServerAddress} (${this.server})`);
-        this.ircClient.connect(ircOptions.retryCount, () => {
+        this.ircClient.connect(0, () => {
           // This callback fires upon successful registration to IRC server
           logger.info(`✅ Successfully connected and registered to IRC server: ${this.server}`);
         });
@@ -797,28 +783,7 @@ class Bot {
       const ircServerAddress = await this.resolveViaGetent(this.server);
 
       // Create new IRC client with resolved IP address
-      const ircOptions = {
-        // Spread config first so our critical fixes can override it
-        ...this.ircOptions,
-        userName: this.nickname,
-        realName: this.nickname,
-        channels: this.channels,
-        floodProtection: true,
-        floodProtectionDelay: 500,
-        retryCount: 0, // CRITICAL: Disable auto-retry, let RecoveryManager handle it
-        autoRenick: true,
-        autoConnect: false, // CRITICAL: Must come AFTER spread to override any config setting
-      };
-
-      // Use resolved IP with SNI for TLS
-      const enhancedOptions = {
-        ...ircOptions,
-        secure: ircOptions.secure ? {
-          servername: this.server // SNI uses original hostname for TLS validation
-        } : false
-      };
-
-      this.ircClient = new irc.Client(ircServerAddress, this.nickname, enhancedOptions);
+      this.ircClient = new irc.Client(ircServerAddress, this.nickname, this.buildIrcClientOptions());
 
       // Re-initialize IRC user manager with WHOIS disabled by default
       this.ircUserManager = new IRCUserManager(this.ircClient, {
@@ -862,6 +827,71 @@ class Bot {
       // Always reset reconnection flag
       this.ircReconnecting = false;
     }
+  }
+
+  /** Map top-level connection config keys onto irc-upd client options. */
+  private static connectionOverridesFrom(options: Record<string, unknown>): Record<string, unknown> {
+    const overrides: Record<string, unknown> = {};
+    if (options.port !== undefined) overrides.port = options.port;
+    if (options.secure !== undefined) overrides.secure = options.secure;
+    if (options.password !== undefined) overrides.password = options.password;
+    const sasl = options.sasl as { username?: string; password?: string } | undefined;
+    if (sasl?.username && sasl.password) {
+      // irc-upd authenticates SASL PLAIN with opt.userName / opt.password
+      overrides.sasl = true;
+      overrides.userName = sasl.username;
+      overrides.password = sasl.password;
+    }
+    return overrides;
+  }
+
+  /** Effective IRC password (server PASS / SASL / NickServ), if any is configured. */
+  get ircPassword(): string | undefined {
+    const merged = { ...(this.ircOptions as Record<string, unknown> | undefined), ...this.ircConnectionOverrides };
+    return typeof merged.password === 'string' ? merged.password : undefined;
+  }
+
+  /**
+   * Build options for a new irc-upd Client; used for the initial connection and every
+   * reconnect so both behave identically. Precedence (lowest to highest): bridge defaults,
+   * user ircOptions, top-level connection settings, then settings the bridge must own.
+   */
+  buildIrcClientOptions(): Record<string, unknown> {
+    const options: Record<string, unknown> = {
+      userName: this.nickname,
+      realName: this.nickname,
+      floodProtection: true,
+      floodProtectionDelay: 500,
+      ...(this.ircOptions as Record<string, unknown> | undefined),
+      ...this.ircConnectionOverrides,
+      channels: this.channels,
+      // The bridge owns reconnection (RecoveryManager + DNS workaround), so irc-upd must
+      // neither connect on construction nor retry on its own.
+      retryCount: 0,
+      autoConnect: false,
+      autoRenick: true,
+    };
+
+    // Default to UTF-8 so non-English text relayed to Discord isn't corrupted
+    if (!Object.prototype.hasOwnProperty.call(options, 'encoding')) {
+      if (irc.canConvertEncoding()) {
+        options.encoding = 'utf-8';
+      } else {
+        logger.warn(
+          'Cannot convert message encoding; you may encounter corrupted characters with non-English text.\n' +
+            'For information on how to fix this, please see: https://github.com/Throne3d/node-irc#character-set-detection',
+        );
+      }
+    }
+
+    // We connect to a pre-resolved IP, so TLS needs the hostname for SNI and certificate
+    // validation. Preserve any TLS options the user supplied as an object.
+    const { secure } = options;
+    options.secure = secure
+      ? { ...(typeof secure === 'object' ? secure : {}), servername: this.server }
+      : false;
+
+    return options;
   }
 
   attachListeners() {
@@ -1027,7 +1057,7 @@ class Bot {
       if (!this.ircClient) return;
 
       // Handle 433 (ERR_NICKNAMEINUSE) - Nick is already in use
-      const ircPassword = (this.ircOptions as { password?: string })?.password;
+      const ircPassword = this.ircPassword;
       if (message.rawCommand === '433' && ircPassword && !this.ghostAttempted) {
         const desiredNick = this.nickname;
         const currentNick = message.args[1]; // The nick that's in use
@@ -1056,7 +1086,7 @@ class Bot {
                 logger.debug('IRC client destroyed, skipping NickServ IDENTIFY');
                 return;
               }
-              const pw = (this.ircOptions as { password?: string })?.password;
+              const pw = this.ircPassword;
               if (pw) {
                 this.ircClient.say('NickServ', `IDENTIFY ${pw}`);
               }

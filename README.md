@@ -239,24 +239,31 @@ The bridge maintains comprehensive user information:
   "metrics": {
     "enabled": true,
     "port": 3001,
-    "path": "/metrics"
+    "host": "127.0.0.1",
+    "token": "a-long-random-string"
   },
   "recovery": {
     "maxRetries": 3,
-    "backoffMs": 5000,
-    "enableAutoRecover": true
+    "baseDelay": 5000
   }
 }
 ```
 
 | Field | Description |
 |-------|-------------|
-| `dbPath` | SQLite database file path |
+| `dbPath` | SQLite database file path (or `IRC_DISC_DB_PATH`) |
 | `dbCleanupPMThreadDays` | PM thread retention (1-365 days, default: 7) |
 | `dbCleanupChannelUsersDays` | Channel user cache retention (0.001-365 days, default: 1) |
-| `metrics.enabled` | Enable Prometheus metrics endpoint |
-| `metrics.port` | Metrics server port |
+| `metrics.enabled` | Start the metrics HTTP server |
+| `metrics.port` | Metrics server port (default: 3001) |
+| `metrics.host` | Bind address (default: `127.0.0.1`; use `0.0.0.0` to expose it) |
+| `metrics.token` | Require `Authorization: Bearer <token>` on all endpoints except `/health` (or `METRICS_TOKEN`) |
 | `recovery.maxRetries` | IRC reconnection attempts before circuit breaker trips |
+| `recovery.baseDelay` | Initial reconnect backoff in ms (doubles per attempt up to `maxDelay`) |
+| `rateLimiting.enabled` | Set `false` to disable Discord→IRC rate limiting and spam detection |
+| `logLevel` | `error`, `warn`, `info` or `debug` (the `LOG_LEVEL` env var takes precedence) |
+
+Unknown top-level keys are reported as warnings at startup.
 
 </details>
 
@@ -288,8 +295,8 @@ S3_CONFIG_ENCRYPTION_KEY=your_64_character_hex_key_here
 IRC_DISC_DB_PATH=./discord-irc.db
 
 # Monitoring
-METRICS_ENABLED=true
-METRICS_PORT=3001
+# Bearer token for the metrics server (enable it with `metrics.enabled` in config)
+METRICS_TOKEN=a-long-random-string
 LOG_LEVEL=info
 ```
 

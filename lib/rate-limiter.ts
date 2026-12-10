@@ -2,6 +2,9 @@ import { LRUCache } from 'lru-cache';
 import { logger } from './logger';
 
 export interface RateLimitConfig {
+  /** Set false to disable rate limiting and spam detection entirely (default: true). */
+  enabled: boolean;
+
   // Message rate limiting
   maxMessagesPerMinute: number;
   maxMessagesPerHour: number;
@@ -41,6 +44,7 @@ export class RateLimiter {
 
   constructor(config: Partial<RateLimitConfig> = {}) {
     this.config = {
+      enabled: true,
       maxMessagesPerMinute: 20,
       maxMessagesPerHour: 300,
       duplicateMessageThreshold: 3,
@@ -73,6 +77,7 @@ export class RateLimiter {
    * Returns null if allowed, or a reason string if blocked
    */
   checkMessage(userId: string, username: string, messageContent: string): string | null {
+    if (!this.config.enabled) return null;
     const now = Date.now();
     let user = this.userActivity.get(userId);
 
