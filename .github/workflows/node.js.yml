@@ -1,27 +1,41 @@
-name: Node.js CI
+name: CI
 
 on:
   push:
-    branches: [ main ]
+    branches: [main]
   pull_request:
-    branches: [ main ]
+    branches: [main]
+
+permissions:
+  contents: read
 
 jobs:
   test:
-
     runs-on: ubuntu-latest
-
     strategy:
       matrix:
-        node-version: [16, 18]
-
+        # package.json engines: node >= 22
+        node-version: [22, 24]
     steps:
-    - uses: actions/checkout@v2
-    - name: Use Node.js ${{ matrix.node-version }}
-      uses: actions/setup-node@v3
-      with:
-        node-version: ${{ matrix.node-version }}
-    - run: npm ci
-    - run: npm run build
-    - run: npm run lint
-    - run: npm test
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node-version }}
+          cache: npm
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm run lint
+      - run: npm test
+      - run: npm run build
+      # Fail if the tarball would ship anything outside the allowlist
+      - name: Check package contents
+        run: |
+          npm pack --dry-run --json --ignore-scripts > pack.json
+          node -e '
+            const files = require("./pack.json")[0].files.map((f) => f.path);
+            const allowed = /^(dist\/lib\/.*\.(js|d\.ts)|README\.md|CHANGELOG\.md|LICENSE|package\.json)$/;
+            const bad = files.filter((f) => !allowed.test(f));
+            if (bad.length) { console.error("Unexpected files in package:", bad); process.exit(1); }
+            if (!files.includes("dist/lib/cli.js")) { console.error("dist/lib/cli.js missing"); process.exit(1); }
+            console.log(`${files.length} files OK`);
+          '

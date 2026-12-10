@@ -32,13 +32,13 @@ jobs:
     - name: Setup Node.js
       uses: actions/setup-node@v4
       with:
-        node-version: '18'
-        cache: 'npm'
+        node-version: '22'
 
     - name: Install dependencies
       run: |
         cd docs
-        npm ci
+        # docs/ has no lockfile
+        npm install --no-package-lock
 
     - name: Generate documentation content
       run: |
@@ -105,10 +105,10 @@ jobs:
         EOF
 
     - name: Setup Pages
-      uses: actions/configure-pages@v3
+      uses: actions/configure-pages@v5
 
     - name: Upload artifact
-      uses: actions/upload-pages-artifact@v2
+      uses: actions/upload-pages-artifact@v3
       with:
         path: './docs'
 
@@ -122,4 +122,4 @@ jobs:
     steps:
     - name: Deploy to GitHub Pages
       id: deployment
-      uses: actions/deploy-pages@v2
+      uses: actions/deploy-pages@v4
