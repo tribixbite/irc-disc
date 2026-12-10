@@ -5,9 +5,7 @@
     "buildCommand": "npm run build"
   },
   "deploy": {
-    "startCommand": "npm run start:server",
-    "healthcheckPath": "/health",
-    "healthcheckTimeout": 300,
+    "startCommand": "npm start",
     "restartPolicyType": "on-failure"
   }
 }

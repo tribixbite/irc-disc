@@ -2,7 +2,7 @@
 NODE_ENV = 'production'
 
 [phases.setup]
-nixPkgs = ['nodejs_20', 'bun']
+nixPkgs = ['nodejs_22']
 
 [phases.install]
 cmds = ['npm ci']
@@ -11,4 +11,4 @@ cmds = ['npm ci']
 cmds = ['npm run build']
 
 [start]
-cmd = 'npm run start:server'
+cmd = 'npm start'

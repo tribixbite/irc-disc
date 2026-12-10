@@ -1,5 +1,11 @@
 # Railway Deployment Guide
 
+> **Outdated (2026-12):** the environment-variable-only server mode described below
+> (`IRC_SERVER`, `CHANNEL_MAPPING`, `npm start`) was removed. The bot now always
+> starts from a config file (`npm start` reads `config.json` in the working directory, or
+> pass `-c <file>`); only secrets can come from the environment (`DISCORD_TOKEN`,
+> `IRC_PASSWORD`, `IRC_SASL_*`, `S3_*`). See README.md.
+
 This guide will help you deploy the Discord-IRC bridge on Railway.
 
 ## Quick Deploy

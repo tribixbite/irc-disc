@@ -1,14 +1,13 @@
 {
+  // Type-checking config for the whole project (sources + tests). Emits nothing;
+  // the publishable build uses tsconfig.build.json.
   "extends": "@tsconfig/node22/tsconfig.json",
   "compilerOptions": {
-    "outDir": "dist",
-
+    "noEmit": true,
     "noImplicitAny": false,
-    "allowJs": true,
     "esModuleInterop": true,
     "resolveJsonModule": true,
     "isolatedModules": true
   },
-  "include": ["./lib/**/*", "./test/**/*"],
-  "exclude": ["./lib/server.ts"]
+  "include": ["./lib/**/*", "./test/**/*", "./vitest.config.ts"]
 }

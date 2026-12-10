@@ -16,3 +16,11 @@ test
 *.test.js
 dist/test
 .github
+# Local secrets and state must never be baked into an image
+config.json
+*.db
+*.db-shm
+*.db-wal
+*.db.key
+.mcp.json
+dist

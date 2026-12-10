@@ -1,0 +1,12 @@
+{
+  // Build config: compiles lib/ only into dist/lib/ (the layout package.json "main"/"bin"
+  // point at) and emits type declarations for library consumers.
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "noEmit": false,
+    "rootDir": "./lib",
+    "outDir": "./dist/lib",
+    "declaration": true
+  },
+  "include": ["./lib/**/*"]
+}

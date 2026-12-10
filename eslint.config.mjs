@@ -5,7 +5,7 @@ import tseslint from 'typescript-eslint';
 import { defineConfig, globalIgnores } from "eslint/config";
 
 export default [
-  globalIgnores(['dist/**', 'docs/**', 'coverage/**', 'eslint.config.mjs', 'vitest.config.ts']),
+  globalIgnores(['dist/**', 'docs/**', 'coverage/**', 'eslint.config.mjs', 'test/fixtures/**/*.js']),
   { files: ['{lib,test}/**/*.{js,mjs,cjs,ts}'], ignores: ['test/fixtures/**/*.js'] },
   { languageOptions: { globals: globals.node } },
   pluginJs.configs.recommended,
