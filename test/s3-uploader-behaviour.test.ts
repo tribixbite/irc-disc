@@ -72,4 +72,112 @@ describe('S3Uploader behaviour', () => {
       expect((await uploader.uploadFile('same-user', Buffer.from('x'), `${i}.png`)).success).toBe(true);
     }
   });
+
+  it('rejects active-content file types such as .svg and .html', async () => {
+    const uploader = new S3Uploader({ ...config, rateLimiter: null });
+    for (const name of ['x.svg', 'x.html', 'x.xml', 'x']) {
+      const result = await uploader.uploadFile('u', Buffer.from('<svg/>'), 'a.png', name);
+      expect(result.success).toBe(false);
+      expect(result.error).toMatch(/not allowed/);
+    }
+    expect(sent).toHaveLength(0);
+  });
+
+  it('rejects invalid keys before contacting S3', async () => {
+    const uploader = new S3Uploader({ ...config, rateLimiter: null });
+    expect((await uploader.uploadFile('u', Buffer.from('x'), 'a.png', '../a.png')).success).toBe(false);
+    await expect(uploader.getObjectMetadata('a//b.png')).rejects.toThrow(/empty path segment/);
+    await expect(uploader.deleteObject('a\\b.png')).rejects.toThrow(/separator/);
+    expect(sent).toHaveLength(0);
+  });
+
+  it('URL-encodes key segments in public URLs and copy sources', async () => {
+    const uploader = new S3Uploader({ ...config, rateLimiter: null });
+    const result = await uploader.uploadFile('u', Buffer.from('x'), 'a.png', 'my photos/cat #1.png');
+    expect(result.url).toBe('https://b.s3.us-east-1.amazonaws.com/my%20photos/cat%20%231.png');
+    await uploader.renameObject('a b.png', 'c.png');
+    expect(sent.find((c) => c.type === 'copy')?.input.CopySource).toBe('b/a%20b.png');
+  });
+
+  describe('keyPrefix', () => {
+    const prefixed = { ...config, rateLimiter: null, keyPrefix: '/guild-1/' };
+
+    it('adds the prefix exactly once and returns relative keys from uploads', async () => {
+      const uploader = new S3Uploader(prefixed);
+      const result = await uploader.uploadFile('u', Buffer.from('x'), 'a.png', 'docs/a.png');
+      expect(sent[0].input.Key).toBe('guild-1/docs/a.png');
+      expect(result.key).toBe('docs/a.png');
+      expect(result.url).toBe('https://b.s3.us-east-1.amazonaws.com/guild-1/docs/a.png');
+    });
+
+    it('lists under "<prefix>/" and strips it, so listed keys round-trip', async () => {
+      sendImpl.current = async (cmd) => {
+        if (cmd.type === 'list') {
+          return Promise.resolve({
+            Contents: [{ Key: 'guild-1/docs/a.png', Size: 1 }, { Key: 'guild-1/b.txt', Size: 2 }],
+            IsTruncated: false,
+          });
+        }
+        return Promise.resolve({});
+      };
+      const uploader = new S3Uploader(prefixed);
+
+      const listed = await uploader.listObjects();
+      expect(sent[0].input.Prefix).toBe('guild-1/');
+      expect(listed.objects.map((o) => o.key)).toEqual(['docs/a.png', 'b.txt']);
+
+      await uploader.listObjects('docs/');
+      expect(sent[1].input.Prefix).toBe('guild-1/docs/');
+
+      // Feed a listed key back into info / rename / delete: the prefix is not doubled
+      sent.length = 0;
+      await uploader.getObjectMetadata(listed.objects[0].key);
+      await uploader.renameObject(listed.objects[0].key, 'docs/c.png');
+      await uploader.deleteObject(listed.objects[1].key);
+      expect(sent.map((c) => [c.type, c.input.Key, c.input.CopySource])).toEqual([
+        ['head', 'guild-1/docs/a.png', undefined],
+        ['copy', 'guild-1/docs/c.png', 'b/guild-1/docs/a.png'],
+        ['delete', 'guild-1/docs/a.png', undefined],
+        ['delete', 'guild-1/b.txt', undefined],
+      ]);
+      expect(await uploader.getObjectUrl('b.txt')).toBe('https://b.s3.us-east-1.amazonaws.com/guild-1/b.txt');
+    });
+
+    it('counts the prefix against the 1024-byte key limit', async () => {
+      const uploader = new S3Uploader(prefixed);
+      // 'guild-1/' is 8 bytes, so 1017 + 8 > 1024
+      await expect(uploader.deleteObject('a'.repeat(1017))).rejects.toThrow(/too long/);
+      await uploader.deleteObject('a'.repeat(1016));
+      expect(sent).toHaveLength(1);
+    });
+
+    it('refuses an unusable configured prefix', () => {
+      expect(() => new S3Uploader({ ...prefixed, keyPrefix: 'a/../b' })).toThrow(/\.\./);
+    });
+  });
+
+  describe('objectExists', () => {
+    const uploader = () => new S3Uploader({ ...config, rateLimiter: null });
+
+    it('is true when HeadObject succeeds', async () => {
+      await expect(uploader().objectExists('a.png')).resolves.toBe(true);
+    });
+
+    it.each([
+      Object.assign(new Error('NotFound'), { name: 'NotFound', $metadata: { httpStatusCode: 404 } }),
+      Object.assign(new Error('Unknown'), { name: 'Unknown', $metadata: { httpStatusCode: 404 } }),
+      Object.assign(new Error('NoSuchKey'), { name: 'NoSuchKey' }),
+    ])('is false only for a not-found answer (%s)', async (error) => {
+      sendImpl.current = async () => Promise.reject(error);
+      await expect(uploader().objectExists('a.png')).resolves.toBe(false);
+    });
+
+    it('rethrows other errors (403, network) instead of reporting "absent"', async () => {
+      sendImpl.current = async () =>
+        Promise.reject(Object.assign(new Error('Forbidden'), { name: '403', $metadata: { httpStatusCode: 403 } }));
+      await expect(uploader().objectExists('a.png')).rejects.toThrow('Forbidden');
+      sendImpl.current = async () => Promise.reject(new Error('socket hang up'));
+      await expect(uploader().objectExists('a.png')).rejects.toThrow('socket hang up');
+    });
+  });
 });

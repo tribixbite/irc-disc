@@ -14,17 +14,79 @@ import {
 import { S3_KEY_ENV } from './s3-key-store';
 import { logger } from './logger';
 import Bot from './bot';
-import { S3Uploader } from './s3-uploader';
+import { S3Uploader, ListResult, isSupportedUploadType } from './s3-uploader';
 import type { S3Config } from './persistence';
 import { IRCChannelUser, IRCChannelListItem, IRCUserInfo } from './irc-user-manager';
 import { createDefaultS3RateLimiter } from './s3-rate-limiter';
+import { normalizeKeyPrefix, normalizeS3Key } from './s3-keys';
+import { S3ListSessionStore, parseS3ListCustomId, s3ListNextCustomId } from './s3-list-sessions';
+import { assertSafeEndpoint } from './url-safety';
 
 // Global S3 upload rate limiter (5 uploads per 10 minutes per user)
 const s3RateLimiter = createDefaultS3RateLimiter();
 
+/** Pagination state for `/s3 files list` "Next" buttons (see lib/s3-list-sessions.ts). */
+export const s3ListSessions = new S3ListSessionStore();
+
 export interface SlashCommand {
   data: ApplicationCommandData;
   execute: (interaction: CommandInteraction, bot: Bot) => Promise<void>;
+}
+
+/** Options for {@link runCommand}. */
+interface RunCommandOptions {
+  /** Command name, for logs. */
+  name: string;
+  /**
+   * Acknowledge with an ephemeral deferReply before the handler runs. Required for any
+   * handler that does DB, decryption or network work before its first reply: Discord
+   * drops interactions that are not acknowledged within 3 seconds. The handler must
+   * then answer with editReply.
+   */
+  defer: boolean;
+  /** Require the Administrator permission (default true). */
+  requireAdmin?: boolean;
+  /** Message shown when the handler throws; receives the error. */
+  errorMessage: string | ((error: Error) => string);
+}
+
+/**
+ * Shared command wrapper: admin/guild check, early defer, and one error path through
+ * {@link replyErrorSafely} (which edits the deferred reply, so the user never sees an
+ * endless "thinking..." state).
+ *
+ * TODO: adopt in the remaining handlers that still reply directly and catch on their
+ * own (irc-users, irc-reconnect, irc-ratelimit, irc-metrics, irc-recovery,
+ * irc-mentions, irc-status-notifications (its `test` subcommand sends to Discord before
+ * replying), irc-userinfo, irc-channelinfo, irc-who, irc-command, irc-lists,
+ * irc-channels, pm, irc-dms). They currently reply within the limit or defer
+ * themselves, so this was not changed in the focused fix.
+ */
+async function runCommand(
+  interaction: CommandInteraction,
+  options: RunCommandOptions,
+  handler: () => Promise<void>
+): Promise<void> {
+  if (options.requireAdmin !== false && !interaction.memberPermissions?.has(Permissions.FLAGS.ADMINISTRATOR)) {
+    await interaction.reply({ content: '❌ You need administrator permissions to use this command.', ephemeral: true });
+    return;
+  }
+  if (!interaction.guildId) {
+    await interaction.reply({ content: '❌ Server-only command.', ephemeral: true });
+    return;
+  }
+
+  try {
+    if (options.defer && !interaction.deferred && !interaction.replied) {
+      await interaction.deferReply({ ephemeral: true });
+    }
+    await handler();
+  } catch (error) {
+    const err = error instanceof Error ? error : new Error(String(error));
+    logger.error(`Error in /${options.name}:`, err);
+    const message = typeof options.errorMessage === 'function' ? options.errorMessage(err) : options.errorMessage;
+    await replyErrorSafely(interaction, message);
+  }
 }
 
 /**
@@ -100,15 +162,8 @@ export const statusCommand: SlashCommand = {
   },
   
   async execute(interaction: CommandInteraction, bot: Bot) {
-    if (!hasAdminPermission(interaction)) {
-      await interaction.reply({ 
-        content: '❌ You need administrator permissions to use this command.', 
-        ephemeral: true 
-      });
-      return;
-    }
-
-    try {
+    // Deferred: the uptime lookup below is a DB query
+    await runCommand(interaction, { name: 'irc-status', defer: true, errorMessage: '❌ Failed to retrieve status information.' }, async () => {
       const embed = new MessageEmbed()
         .setTitle('🔗 IRC Bridge Status')
         .setColor(0x00ff00)
@@ -161,15 +216,8 @@ export const statusCommand: SlashCommand = {
         }
       }
 
-      await interaction.reply({ embeds: [embed], ephemeral: true });
-      
-    } catch (error) {
-      logger.error('Error in status command:', error);
-      await interaction.reply({ 
-        content: '❌ Failed to retrieve status information.', 
-        ephemeral: true 
-      });
-    }
+      await interaction.editReply({ embeds: [embed] });
+    });
   }
 };
 
@@ -325,17 +373,9 @@ export const pmCommand: SlashCommand = {
   },
   
   async execute(interaction: CommandInteraction, bot: Bot) {
-    if (!hasAdminPermission(interaction)) {
-      await interaction.reply({ 
-        content: '❌ You need administrator permissions to use this command.', 
-        ephemeral: true 
-      });
-      return;
-    }
-
-    const subcommand = interaction.options.getSubcommand();
-    
-    try {
+    // Deferred: cleanup and close do DB work (and close a Discord API call) first
+    await runCommand(interaction, { name: 'irc-pm', defer: true, errorMessage: '❌ Failed to execute PM command.' }, async () => {
+      const subcommand = interaction.options.getSubcommand();
       switch (subcommand) {
         case 'list': {
           const embed = new MessageEmbed()
@@ -349,47 +389,38 @@ export const pmCommand: SlashCommand = {
             const threadList = Array.from(bot.pmThreads.entries())
               .map(([nick, threadId]) => `**${nick}**: <#${threadId}>`)
               .join('\n');
-            
-            embed.setDescription(threadList.length > 4096 ? 
+
+            embed.setDescription(threadList.length > 4096 ?
               threadList.substring(0, 4093) + '...' : threadList);
           }
 
-          await interaction.reply({ embeds: [embed], ephemeral: true });
+          await interaction.editReply({ embeds: [embed] });
           break;
         }
-        
+
         case 'cleanup': {
           if (!bot.persistence) {
-            await interaction.reply({ 
-              content: '❌ Persistence service not available.', 
-              ephemeral: true 
-            });
+            await interaction.editReply({ content: '❌ Persistence service not available.' });
             return;
           }
 
           await bot.persistence.cleanup();
-          await interaction.reply({ 
-            content: '✅ PM thread cleanup completed.', 
-            ephemeral: true 
-          });
+          await interaction.editReply({ content: '✅ PM thread cleanup completed.' });
           break;
         }
-        
+
         case 'close': {
           const nickname = interaction.options.getString('nickname', true);
           const threadId = bot.pmThreads.get(nickname.toLowerCase());
-          
+
           if (!threadId) {
-            await interaction.reply({ 
-              content: `❌ No active PM thread found for ${nickname}.`, 
-              ephemeral: true 
-            });
+            await interaction.editReply({ content: `❌ No active PM thread found for ${nickname}.` });
             return;
           }
 
           // Remove from memory
           bot.pmThreads.delete(nickname.toLowerCase());
-          
+
           // Remove from persistence
           if (bot.persistence) {
             await bot.persistence.deletePMThread(nickname);
@@ -405,27 +436,14 @@ export const pmCommand: SlashCommand = {
             logger.warn('Failed to archive thread:', error);
           }
 
-          await interaction.reply({ 
-            content: `✅ Closed PM thread for ${nickname}.`, 
-            ephemeral: true 
-          });
+          await interaction.editReply({ content: `✅ Closed PM thread for ${nickname}.` });
           break;
         }
-        
+
         default:
-          await interaction.reply({ 
-            content: '❌ Unknown subcommand.', 
-            ephemeral: true 
-          });
+          await interaction.editReply({ content: '❌ Unknown subcommand.' });
       }
-      
-    } catch (error) {
-      logger.error('Error in PM command:', error);
-      await interaction.reply({ 
-        content: '❌ Failed to execute PM command.', 
-        ephemeral: true 
-      });
-    }
+    });
   }
 };
 
@@ -1147,27 +1165,115 @@ export const recoveryCommand: SlashCommand = {
   }
 };
 
-// S3 Config command handlers
+/** S3 uploader for a guild's stored configuration (slash commands enforce rate limits). */
+function createGuildUploader(config: S3Config): S3Uploader {
+  return new S3Uploader({
+    rateLimiter: null,
+    region: config.region,
+    bucket: config.bucket,
+    accessKeyId: config.accessKeyId,
+    secretAccessKey: config.secretAccessKey,
+    endpoint: config.endpoint,
+    keyPrefix: config.keyPrefix,
+    publicUrlBase: config.publicUrlBase,
+    forcePathStyle: config.forcePathStyle
+  });
+}
+
+/** Where an upload will be stored, and the requested key if it had to be renamed. */
+interface UploadTarget {
+  /** Relative key (see lib/s3-keys.ts) the file will be uploaded to. */
+  key: string;
+  /** Originally requested key, set when it was taken and `key` is a renamed variant. */
+  renamedFrom?: string;
+}
+
+/**
+ * Validate the folder and file name of a slash-command upload and pick a free key.
+ *
+ * Applies the same file-type allow-list as bridged attachments (the stored name decides
+ * the Content-Type the public bucket serves, so `.svg`/`.html` would be stored XSS), and
+ * renames with a timestamp when the key is taken. Errors other than "not found" from the
+ * existence probe propagate, so a 403 never leads to a silent overwrite.
+ *
+ * @throws {S3KeyError} for an invalid folder or name; Error for a disallowed type
+ */
+async function resolveUploadTarget(uploader: S3Uploader, folder: string | undefined, filename: string): Promise<UploadTarget> {
+  const name = normalizeS3Key(filename, { label: 'file name' });
+  if (!isSupportedUploadType(name)) {
+    const ext = name.includes('.') ? name.substring(name.lastIndexOf('.')) : '(none)';
+    throw new Error(`File type ${ext} is not allowed. Allowed: images, PDF, text, JSON, ZIP, MP4, MP3, WAV.`);
+  }
+  const cleanFolder = folder ? normalizeS3Key(folder, { label: 'folder' }) : undefined;
+  const requested = normalizeS3Key(cleanFolder ? `${cleanFolder}/${name}` : name);
+
+  if (!(await uploader.objectExists(requested))) return { key: requested };
+
+  // Taken: insert a timestamp before the extension of the last path segment
+  const slash = requested.lastIndexOf('/');
+  const dir = slash >= 0 ? requested.substring(0, slash + 1) : '';
+  const base = requested.substring(slash + 1);
+  const dot = base.lastIndexOf('.');
+  const renamed = dot > 0
+    ? `${dir}${base.substring(0, dot)}_${Date.now()}${base.substring(dot)}`
+    : `${dir}${base}_${Date.now()}`;
+  return { key: normalizeS3Key(renamed), renamedFrom: requested };
+}
+
+/**
+ * Embed and "Next" button for one page of `/s3 files list`. The button state is kept in
+ * {@link s3ListSessions}, bound to the requesting user and guild.
+ */
+function buildS3ListPage(
+  config: S3Config,
+  result: ListResult,
+  page: number,
+  owner: { userId: string; guildId: string },
+  prefix?: string
+): { embeds: MessageEmbed[]; components: MessageActionRow[] } {
+  const embed = new MessageEmbed().setTitle(`📁 Files in ${config.bucket}`).setColor('#3498db').setTimestamp();
+  if (prefix) embed.setDescription(`Prefix: \`${prefix}\``);
+
+  const fileList = result.objects.map(obj => {
+    const sizeKB = (obj.size / 1024).toFixed(2);
+    const date = obj.lastModified.toISOString().split('T')[0];
+    return `\`${obj.key}\` - ${sizeKB} KB - ${date}`;
+  }).join('\n');
+  embed.addField(`Files (${result.objects.length})`, fileList.substring(0, 1024), false);
+
+  const components: MessageActionRow[] = [];
+  if (result.isTruncated && result.nextContinuationToken) {
+    const id = s3ListSessions.create({
+      userId: owner.userId,
+      guildId: owner.guildId,
+      prefix,
+      continuationToken: result.nextContinuationToken,
+      page: page + 1
+    });
+    components.push(new MessageActionRow().addComponents(
+      new MessageButton().setCustomId(s3ListNextCustomId(id)).setLabel('Next →').setStyle('PRIMARY')
+    ));
+    embed.setFooter({ text: `Page ${page} - More files available` });
+  } else if (page > 1) {
+    embed.setFooter({ text: `Page ${page} - End of list` });
+  }
+  return { embeds: [embed], components };
+}
+
+// S3 Config command handlers (the interaction is already deferred by runCommand)
 async function handleS3ConfigCommands(interaction: CommandInteraction, bot: Bot, subcommand: string): Promise<void> {
   const guildId = interaction.guildId!;
 
   switch (subcommand) {
     case 'set': {
-      await interaction.deferReply({ ephemeral: true });
-
-      // Never rotate an existing key here: it is shared by every guild's stored config.
-      const keyWasGenerated = !process.env[S3_KEY_ENV];
-      // Persisted by the key store; the key itself is never echoed to Discord.
-      await bot.s3KeyStore.getOrCreate();
-
       const bucket = interaction.options.getString('bucket', true);
       const region = interaction.options.getString('region', true);
       const accessKeyId = interaction.options.getString('access_key_id', true);
       const secretAccessKey = interaction.options.getString('secret_access_key', true);
-      const endpoint = interaction.options.getString('endpoint') || undefined;
-      const keyPrefix = interaction.options.getString('key_prefix') || undefined;
+      const rawEndpoint = interaction.options.getString('endpoint') || undefined;
+      const rawKeyPrefix = interaction.options.getString('key_prefix') || undefined;
       const maxFileSizeMb = interaction.options.getInteger('max_file_size_mb') || 100;
-      const defaultFolder = interaction.options.getString('default_folder') || undefined;
+      const rawDefaultFolder = interaction.options.getString('default_folder') || undefined;
       const autoShareToIRC = interaction.options.getBoolean('auto_share_to_irc') ?? false;
       const urlShortenerPrefix = interaction.options.getString('url_shortener_prefix') || undefined;
 
@@ -1176,13 +1282,32 @@ async function handleS3ConfigCommands(interaction: CommandInteraction, bot: Bot,
         return;
       }
 
+      // Validate everything before anything is saved or any connection is attempted
+      let endpoint: string | undefined;
+      let keyPrefix: string | undefined;
+      let defaultFolder: string | undefined;
+      try {
+        // https only, and not loopback/private/link-local (SSRF). Config-time check only;
+        // see assertSafeEndpoint about DNS rebinding.
+        endpoint = rawEndpoint ? (await assertSafeEndpoint(rawEndpoint)).toString().replace(/\/$/, '') : undefined;
+        keyPrefix = normalizeKeyPrefix(rawKeyPrefix);
+        defaultFolder = rawDefaultFolder ? normalizeS3Key(rawDefaultFolder, { label: 'default folder' }) : undefined;
+      } catch (error) {
+        await interaction.editReply({ content: `❌ ${(error as Error).message}` });
+        return;
+      }
+
+      // Never rotate an existing key here: it is shared by every guild's stored config.
+      const keyWasGenerated = !process.env[S3_KEY_ENV];
+      // Persisted by the key store; the key itself is never echoed to Discord.
+      await bot.s3KeyStore.getOrCreate();
+
       try {
         const s3Config: S3Config = { guildId, bucket, region, endpoint, accessKeyId, secretAccessKey, keyPrefix, publicUrlBase: undefined, forcePathStyle: !!endpoint, maxFileSizeMb, allowedRoles: undefined, defaultFolder, autoShareToIRC, urlShortenerPrefix, createdAt: Date.now(), updatedAt: Date.now() };
         if (!bot.persistence) throw new Error('Database not available');
         await bot.persistence.saveS3Config(s3Config);
 
-        const testUploader = new S3Uploader({ rateLimiter: null,  region, bucket, accessKeyId, secretAccessKey, endpoint, keyPrefix, forcePathStyle: s3Config.forcePathStyle });
-        const testResult = await testUploader.testConnection();
+        const testResult = await createGuildUploader(s3Config).testConnection();
 
         // Build response message
         let responseMessage = '';
@@ -1212,7 +1337,6 @@ async function handleS3ConfigCommands(interaction: CommandInteraction, bot: Bot,
     }
 
     case 'view': {
-      await interaction.deferReply({ ephemeral: true });
       if (!bot.persistence) { await interaction.editReply({ content: '❌ Database not available.' }); return; }
       const config = await bot.persistence.getS3Config(guildId);
       if (!config) { await interaction.editReply({ content: '❌ **Not Configured**\n\nUse `/s3 config set`.' }); return; }
@@ -1227,19 +1351,16 @@ async function handleS3ConfigCommands(interaction: CommandInteraction, bot: Bot,
     }
 
     case 'test': {
-      await interaction.deferReply({ ephemeral: true });
       if (!bot.persistence) { await interaction.editReply({ content: '❌ Database not available.' }); return; }
       const config = await bot.persistence.getS3Config(guildId);
       if (!config) { await interaction.editReply({ content: '❌ Use `/s3 config set` first.' }); return; }
 
-      const uploader = new S3Uploader({ rateLimiter: null,  region: config.region, bucket: config.bucket, accessKeyId: config.accessKeyId, secretAccessKey: config.secretAccessKey, endpoint: config.endpoint, keyPrefix: config.keyPrefix, forcePathStyle: config.forcePathStyle });
-      const result = await uploader.testConnection();
+      const result = await createGuildUploader(config).testConnection();
       await interaction.editReply({ content: result.success ? '✅ **Test Successful**' : `❌ **Test Failed**\n\n${result.error}` });
       break;
     }
 
     case 'remove': {
-      await interaction.deferReply({ ephemeral: true });
       if (!bot.persistence) { await interaction.editReply({ content: '❌ Database not available.' }); return; }
       await bot.persistence.deleteS3Config(guildId);
       await interaction.editReply({ content: '✅ **S3 Configuration Removed**' });
@@ -1248,19 +1369,17 @@ async function handleS3ConfigCommands(interaction: CommandInteraction, bot: Bot,
   }
 }
 
-// S3 Files command handlers
+// S3 Files command handlers (the interaction is already deferred by runCommand)
 async function handleS3FilesCommands(interaction: CommandInteraction, bot: Bot, subcommand: string): Promise<void> {
   const guildId = interaction.guildId!;
-  if (!bot.persistence) { await interaction.reply({ content: '❌ Database not available.', ephemeral: true }); return; }
+  if (!bot.persistence) { await interaction.editReply({ content: '❌ Database not available.' }); return; }
   const config = await bot.persistence.getS3Config(guildId);
-  if (!config) { await interaction.reply({ content: '❌ **Not Configured**\n\nUse `/s3 config set` first.', ephemeral: true }); return; }
+  if (!config) { await interaction.editReply({ content: '❌ **Not Configured**\n\nUse `/s3 config set` first.' }); return; }
 
-  const uploader = new S3Uploader({ rateLimiter: null,  region: config.region, bucket: config.bucket, accessKeyId: config.accessKeyId, secretAccessKey: config.secretAccessKey, endpoint: config.endpoint, keyPrefix: config.keyPrefix, publicUrlBase: config.publicUrlBase, forcePathStyle: config.forcePathStyle });
+  const uploader = createGuildUploader(config);
 
   switch (subcommand) {
     case 'upload': {
-      await interaction.deferReply({ ephemeral: true });
-
       // Check rate limit
       const rateLimit = s3RateLimiter.checkLimit(interaction.user.id);
       if (!rateLimit.allowed) {
@@ -1280,35 +1399,23 @@ async function handleS3FilesCommands(interaction: CommandInteraction, bot: Bot, 
       }
 
       try {
-        const buffer = await downloadAttachment(attachment.url);
         const filename = customName || attachment.name || 'file';
-        const customFilename = folder ? `${folder}/${filename}` : filename;
-
-        // Check if file already exists and auto-rename if needed
-        let finalFilename = customFilename;
-        try {
-          await uploader.getObjectMetadata(customFilename);
-          // File exists - auto-rename with timestamp
-          const timestamp = Date.now();
-          const ext = filename.includes('.') ? filename.substring(filename.lastIndexOf('.')) : '';
-          const baseName = filename.includes('.') ? filename.substring(0, filename.lastIndexOf('.')) : filename;
-          const renamedFile = `${baseName}_${timestamp}${ext}`;
-          finalFilename = folder ? `${folder}/${renamedFile}` : renamedFile;
-
+        // Validate name/folder/type and probe for an existing object before downloading
+        const target = await resolveUploadTarget(uploader, folder, filename);
+        if (target.renamedFrom) {
           await interaction.editReply({
-            content: `⚠️ **File Renamed**\n\nOriginal: \`${customFilename}\`\nRenamed to: \`${finalFilename}\`\n\nUploading...`
+            content: `⚠️ **File Renamed**\n\nOriginal: \`${target.renamedFrom}\`\nRenamed to: \`${target.key}\`\n\nUploading...`
           });
-        } catch {
-          // File doesn't exist, continue with original name
         }
 
-        const result = await uploader.uploadFile(interaction.user.id, buffer, filename, finalFilename || undefined);
+        const buffer = await downloadAttachment(attachment.url);
+        const result = await uploader.uploadFile(interaction.user.id, buffer, filename, target.key);
 
         if (result.success) {
           const embed = new MessageEmbed().setTitle('✅ Upload Success').setColor('#00ff00')
             .addField('File', filename, true).addField('Size', `${(attachment.size / 1024).toFixed(2)} KB`, true)
             .addField('Key', result.key!, false).addField('URL', result.url!, false).setTimestamp();
-          await interaction.editReply({ embeds: [embed] });
+          await interaction.editReply({ content: null, embeds: [embed] });
 
           // Auto-share to IRC if enabled
           if (config.autoShareToIRC && result.url && interaction.channel) {
@@ -1316,12 +1423,12 @@ async function handleS3FilesCommands(interaction: CommandInteraction, bot: Bot, 
               bot,
               interaction.channel.id,
               interaction.user.username,
-              finalFilename,
+              target.key,
               result.url,
               config.urlShortenerPrefix
             );
             if (sharedToIRC) {
-              logger.debug(`Auto-shared upload to IRC: ${finalFilename}`);
+              logger.debug(`Auto-shared upload to IRC: ${target.key}`);
             }
           }
         } else {
@@ -1334,44 +1441,16 @@ async function handleS3FilesCommands(interaction: CommandInteraction, bot: Bot, 
     }
 
     case 'list': {
-      await interaction.deferReply({ ephemeral: true });
-      const prefix = interaction.options.getString('prefix') || undefined;
-
       try {
+        const rawPrefix = interaction.options.getString('prefix') || undefined;
+        const prefix = rawPrefix ? normalizeS3Key(rawPrefix, { label: 'prefix', allowTrailingSlash: true }) : undefined;
         const result = await uploader.listObjects(prefix);
         if (result.objects.length === 0) {
           await interaction.editReply({ content: '📁 **No files found**' });
           return;
         }
 
-        const embed = new MessageEmbed().setTitle(`📁 Files in ${config.bucket}`).setColor('#3498db').setTimestamp();
-        if (prefix) embed.setDescription(`Prefix: \`${prefix}\``);
-
-        const fileList = result.objects.map(obj => {
-          const sizeKB = (obj.size / 1024).toFixed(2);
-          const date = obj.lastModified.toISOString().split('T')[0];
-          return `\`${obj.key}\` - ${sizeKB} KB - ${date}`;
-        }).join('\n');
-
-        embed.addField(`Files (${result.objects.length})`, fileList.substring(0, 1024), false);
-
-        // Add pagination buttons if there are more results
-        const components: MessageActionRow[] = [];
-        if (result.isTruncated && result.nextContinuationToken) {
-          const row = new MessageActionRow().addComponents(
-            new MessageButton()
-              .setCustomId(`s3_list_next_${result.nextContinuationToken}_${prefix || 'null'}`)
-              .setLabel('Next →')
-              .setStyle('PRIMARY')
-          );
-          components.push(row);
-          embed.setFooter({ text: 'Page 1 - More files available' });
-        }
-
-        await interaction.editReply({
-          embeds: [embed],
-          components
-        });
+        await interaction.editReply(buildS3ListPage(config, result, 1, { userId: interaction.user.id, guildId }, prefix));
       } catch (error) {
         await interaction.editReply({ content: `❌ List failed: ${(error as Error).message}` });
       }
@@ -1379,10 +1458,9 @@ async function handleS3FilesCommands(interaction: CommandInteraction, bot: Bot, 
     }
 
     case 'info': {
-      await interaction.deferReply({ ephemeral: true });
-      const key = interaction.options.getString('key', true);
-
       try {
+        // Keys are relative to the configured prefix, exactly as /s3 files list shows them
+        const key = normalizeS3Key(interaction.options.getString('key', true));
         const metadata = await uploader.getObjectMetadata(key);
         const url = await uploader.getObjectUrl(key);
 
@@ -1413,11 +1491,14 @@ async function handleS3FilesCommands(interaction: CommandInteraction, bot: Bot, 
     }
 
     case 'rename': {
-      await interaction.deferReply({ ephemeral: true });
-      const oldKey = interaction.options.getString('old_key', true);
-      const newKey = interaction.options.getString('new_key', true);
-
       try {
+        const oldKey = normalizeS3Key(interaction.options.getString('old_key', true), { label: 'old key' });
+        const newKey = normalizeS3Key(interaction.options.getString('new_key', true), { label: 'new key' });
+        // The new name decides the served Content-Type: same allow-list as uploads
+        if (!isSupportedUploadType(newKey)) {
+          await interaction.editReply({ content: '❌ Rename failed: the new key has a file type that is not allowed.' });
+          return;
+        }
         await uploader.renameObject(oldKey, newKey);
         const newUrl = await uploader.getObjectUrl(newKey);
 
@@ -1437,10 +1518,9 @@ async function handleS3FilesCommands(interaction: CommandInteraction, bot: Bot, 
     }
 
     case 'delete': {
-      await interaction.deferReply({ ephemeral: true });
-      const key = interaction.options.getString('key', true);
-
       try {
+        const key = normalizeS3Key(interaction.options.getString('key', true));
+
         // Show confirmation warning
         const embed = new MessageEmbed()
           .setTitle('⚠️  Confirm Deletion')
@@ -1533,9 +1613,8 @@ async function handleS3FilesCommands(interaction: CommandInteraction, bot: Bot, 
   }
 }
 
-// S3 Status command handler
+// S3 Status command handler (the interaction is already deferred by runCommand)
 async function handleS3StatusCommand(interaction: CommandInteraction, bot: Bot): Promise<void> {
-  await interaction.deferReply({ ephemeral: true });
   const embed = new MessageEmbed().setTitle('📊 S3 Storage Status').setColor('#3498db').setTimestamp();
 
   if (!bot.persistence) {
@@ -1557,9 +1636,8 @@ async function handleS3StatusCommand(interaction: CommandInteraction, bot: Bot):
   await interaction.editReply({ embeds: [embed] });
 }
 
-// S3 Share command handler - Upload and share in one action
+// S3 Share command handler - Upload and share in one action (already deferred by runCommand)
 async function handleS3ShareCommand(interaction: CommandInteraction, bot: Bot): Promise<void> {
-  await interaction.deferReply({ ephemeral: true });
   const guildId = interaction.guildId!;
 
   if (!bot.persistence) {
@@ -1603,41 +1681,19 @@ async function handleS3ShareCommand(interaction: CommandInteraction, bot: Bot): 
   }
 
   try {
-    // Upload to S3
-    const uploader = new S3Uploader({ rateLimiter: null, 
-      region: config.region,
-      bucket: config.bucket,
-      accessKeyId: config.accessKeyId,
-      secretAccessKey: config.secretAccessKey,
-      endpoint: config.endpoint,
-      keyPrefix: config.keyPrefix,
-      publicUrlBase: config.publicUrlBase,
-      forcePathStyle: config.forcePathStyle
-    });
-
-    const buffer = await downloadAttachment(attachment.url);
+    const uploader = createGuildUploader(config);
     const filename = customName || attachment.name || 'file';
-    const customFilename = folder ? `${folder}/${filename}` : filename;
 
-    // Check if file already exists and auto-rename if needed
-    let finalFilename = customFilename;
-    try {
-      await uploader.getObjectMetadata(customFilename);
-      // File exists - auto-rename with timestamp
-      const timestamp = Date.now();
-      const ext = filename.includes('.') ? filename.substring(filename.lastIndexOf('.')) : '';
-      const baseName = filename.includes('.') ? filename.substring(0, filename.lastIndexOf('.')) : filename;
-      const renamedFile = `${baseName}_${timestamp}${ext}`;
-      finalFilename = folder ? `${folder}/${renamedFile}` : renamedFile;
-
+    // Validate name/folder/type and probe for an existing object before downloading
+    const target = await resolveUploadTarget(uploader, folder, filename);
+    if (target.renamedFrom) {
       await interaction.editReply({
-        content: `⚠️ **File Renamed**\n\nOriginal: \`${customFilename}\`\nRenamed to: \`${finalFilename}\`\n\nUploading and sharing...`
+        content: `⚠️ **File Renamed**\n\nOriginal: \`${target.renamedFrom}\`\nRenamed to: \`${target.key}\`\n\nUploading and sharing...`
       });
-    } catch {
-      // File doesn't exist, continue with original name
     }
 
-    const result = await uploader.uploadFile(interaction.user.id, buffer, filename, finalFilename || undefined);
+    const buffer = await downloadAttachment(attachment.url);
+    const result = await uploader.uploadFile(interaction.user.id, buffer, filename, target.key);
 
     if (!result.success) {
       await interaction.editReply({ content: `❌ Upload failed: ${result.error}` });
@@ -1649,7 +1705,7 @@ async function handleS3ShareCommand(interaction: CommandInteraction, bot: Bot): 
       bot,
       targetChannel.id,
       interaction.user.username,
-      finalFilename,
+      target.key,
       result.url!,
       config.urlShortenerPrefix
     );
@@ -1681,7 +1737,7 @@ async function handleS3ShareCommand(interaction: CommandInteraction, bot: Bot): 
     // Update ephemeral reply
     if (sharedToIRC) {
       await interaction.editReply({
-        content: `✅ **File Shared**\n\nDiscord: <#${targetChannel.id}>\nIRC: Notified\nFilename: ${finalFilename}\nURL: ${result.url}`
+        content: `✅ **File Shared**\n\nDiscord: <#${targetChannel.id}>\nIRC: Notified\nFilename: ${target.key}\nURL: ${result.url}`
       });
     } else {
       await interaction.editReply({
@@ -1750,16 +1806,9 @@ export const s3Command: SlashCommand = {
   },
 
   async execute(interaction: CommandInteraction, bot: Bot) {
-    if (!interaction.memberPermissions?.has(Permissions.FLAGS.ADMINISTRATOR)) {
-      await interaction.reply({ content: '❌ Administrator permissions required.', ephemeral: true });
-      return;
-    }
-    if (!interaction.guildId) {
-      await interaction.reply({ content: '❌ Server-only command.', ephemeral: true });
-      return;
-    }
-
-    try {
+    // Every subcommand reads (and decrypts) the guild config and/or talks to S3 before
+    // answering, so all of them are deferred up front.
+    await runCommand(interaction, { name: 's3', defer: true, errorMessage: (error) => `❌ Error: ${error.message}` }, async () => {
       const subcommandGroup = interaction.options.getSubcommandGroup(false);
       const subcommand = interaction.options.getSubcommand();
 
@@ -1767,15 +1816,7 @@ export const s3Command: SlashCommand = {
       else if (subcommandGroup === 'files') await handleS3FilesCommands(interaction, bot, subcommand);
       else if (subcommand === 'share') await handleS3ShareCommand(interaction, bot);
       else if (subcommand === 'status') await handleS3StatusCommand(interaction, bot);
-    } catch (error) {
-      logger.error('S3 command error:', error);
-      try {
-        const method = interaction.deferred || interaction.replied ? 'editReply' : 'reply';
-        await interaction[method]({ content: `❌ Error: ${(error as Error).message}`, ephemeral: true });
-      } catch (replyError) {
-        logger.error('Failed to send error:', replyError);
-      }
-    }
+    });
   }
 };
 
@@ -3602,12 +3643,15 @@ async function isFromBridgedGuild(interaction: CommandInteraction | ButtonIntera
 }
 
 /**
- * Reply with an ephemeral error, using followUp when the interaction was already
- * acknowledged. Never throws: the interaction token may have expired.
+ * Reply with an ephemeral error. A deferred interaction gets its pending reply edited
+ * (otherwise it would stay on "thinking..."); one already answered gets a followUp.
+ * Never throws: the interaction token may have expired.
  */
 async function replyErrorSafely(interaction: CommandInteraction | ButtonInteraction, content: string): Promise<void> {
   try {
-    if (interaction.replied || interaction.deferred) {
+    if (interaction.deferred && !interaction.replied) {
+      await interaction.editReply({ content, embeds: [], components: [] });
+    } else if (interaction.replied) {
       await interaction.followUp({ content, ephemeral: true });
     } else {
       await interaction.reply({ content, ephemeral: true });
@@ -3655,7 +3699,8 @@ export async function handleButtonInteraction(interaction: ButtonInteraction, bo
     return;
   }
 
-  // Handle S3 list pagination buttons
+  // S3 list pagination buttons (`s3_list_next:<id>`; legacy `s3_list_next_...` too,
+  // which the handler answers as expired)
   if (customId.startsWith('s3_list_')) {
     await handleS3ListPagination(interaction, bot);
     return;
@@ -3668,115 +3713,45 @@ export async function handleButtonInteraction(interaction: ButtonInteraction, bo
   });
 }
 
-// Handle S3 list pagination
+// Handle S3 list pagination ("Next" buttons built by buildS3ListPage)
 async function handleS3ListPagination(interaction: ButtonInteraction, bot: Bot): Promise<void> {
+  // Look the session up before acknowledging, so expiry can be answered ephemerally.
+  // Unknown ids include buttons from before a restart and the legacy customId format.
+  const id = parseS3ListCustomId(interaction.customId);
+  const session = id ? s3ListSessions.get(id) : undefined;
+  if (!session || session.guildId !== interaction.guildId) {
+    await interaction.reply({ content: '⌛ This list has expired, run `/s3 files list` again.', ephemeral: true });
+    return;
+  }
+  if (session.userId !== interaction.user.id) {
+    await interaction.reply({ content: '❌ Only the person who ran `/s3 files list` can page through it.', ephemeral: true });
+    return;
+  }
+
+  // Decrypting the config and listing can exceed Discord's 3 s limit
   await interaction.deferUpdate();
 
   try {
-    // Parse customId: "s3_list_next_TOKEN_PREFIX" or "s3_list_prev_TOKEN_PREFIX"
-    const parts = interaction.customId.split('_');
-    if (parts.length < 4) {
-      await interaction.editReply({
-        content: '❌ Invalid pagination button format.',
-        components: []
-      });
-      return;
-    }
-
-    const _action = parts[2]; // 'next' or 'prev' - reserved for future use
-    const token = parts[3] !== 'null' ? parts[3] : undefined;
-    const prefix = parts[4] !== 'null' ? parts[4] : undefined;
-
-    // Get S3 configuration from bot
-    const guildId = interaction.guildId!;
     if (!bot.persistence) {
-      await interaction.editReply({
-        content: '❌ Database not available.',
-        components: []
-      });
+      await interaction.editReply({ content: '❌ Database not available.', embeds: [], components: [] });
       return;
     }
 
-    const config = await bot.persistence.getS3Config(guildId);
+    const config = await bot.persistence.getS3Config(session.guildId);
     if (!config) {
-      await interaction.editReply({
-        content: '❌ S3 is not configured.',
-        components: []
-      });
+      await interaction.editReply({ content: '❌ S3 is not configured.', embeds: [], components: [] });
       return;
     }
 
-    // Create uploader and fetch next page
-    const uploader = new S3Uploader({ rateLimiter: null, 
-      region: config.region,
-      bucket: config.bucket,
-      accessKeyId: config.accessKeyId,
-      secretAccessKey: config.secretAccessKey,
-      endpoint: config.endpoint,
-      keyPrefix: config.keyPrefix,
-      publicUrlBase: config.publicUrlBase,
-      forcePathStyle: config.forcePathStyle
-    });
-    const result = await uploader.listObjects(prefix, token);
-
+    const result = await createGuildUploader(config).listObjects(session.prefix, session.continuationToken);
     if (result.objects.length === 0) {
-      await interaction.editReply({
-        content: '📁 **No more files found**',
-        components: []
-      });
+      await interaction.editReply({ content: '📁 **No more files found**', embeds: [], components: [] });
       return;
     }
 
-    // Build embed with file list
-    const embed = new MessageEmbed()
-      .setTitle(`📁 Files in ${config.bucket}`)
-      .setColor('#3498db')
-      .setTimestamp();
-
-    if (prefix) {
-      embed.setDescription(`Prefix: \`${prefix}\``);
-    }
-
-    const fileList = result.objects.map(obj => {
-      const sizeKB = (obj.size / 1024).toFixed(2);
-      const date = obj.lastModified.toISOString().split('T')[0];
-      return `\`${obj.key}\` - ${sizeKB} KB - ${date}`;
-    }).join('\n');
-
-    embed.addField(`Files (${result.objects.length})`, fileList.substring(0, 1024), false);
-
-    // Add pagination buttons
-    const components: MessageActionRow[] = [];
-    const buttons: MessageButton[] = [];
-
-    // Add "Next" button if there are more results
-    if (result.isTruncated && result.nextContinuationToken) {
-      buttons.push(
-        new MessageButton()
-          .setCustomId(`s3_list_next_${result.nextContinuationToken}_${prefix || 'null'}`)
-          .setLabel('Next →')
-          .setStyle('PRIMARY')
-      );
-      embed.setFooter({ text: 'More files available' });
-    } else {
-      embed.setFooter({ text: 'End of list' });
-    }
-
-    if (buttons.length > 0) {
-      const row = new MessageActionRow().addComponents(...buttons);
-      components.push(row);
-    }
-
-    await interaction.editReply({
-      embeds: [embed],
-      components
-    });
-
+    await interaction.editReply(buildS3ListPage(config, result, session.page, session, session.prefix));
   } catch (error) {
     logger.error('Error handling S3 list pagination:', error);
-    await interaction.editReply({
-      content: `❌ Pagination failed: ${(error as Error).message}`,
-      components: []
-    });
+    await replyErrorSafely(interaction, `❌ Pagination failed: ${(error as Error).message}`);
   }
 }

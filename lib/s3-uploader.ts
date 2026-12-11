@@ -13,6 +13,38 @@ import { logger } from './logger';
 import { S3RateLimiter, S3RateLimitConfig, createDefaultS3RateLimiter } from './s3-rate-limiter';
 import crypto from 'crypto';
 import path from 'path';
+import { S3_MAX_KEY_BYTES, joinKeyPrefix, normalizeKeyPrefix, normalizeS3Key, stripKeyPrefix } from './s3-keys';
+
+/**
+ * Extensions accepted for upload. Formats a browser would execute when opened from the
+ * bucket's public URL (`.svg`, `.xml`, `.html`, ...) are deliberately absent: objects are
+ * public-read, so such a file would be stored XSS on the bucket/CDN origin.
+ */
+const SUPPORTED_UPLOAD_EXTENSIONS: ReadonlySet<string> = new Set([
+  '.jpg', '.jpeg', '.png', '.gif', '.webp', '.bmp', '.ico', '.tiff',
+  '.pdf', '.txt', '.json', '.zip', '.mp4', '.mp3', '.wav'
+]);
+
+/** True if `filename`'s extension may be uploaded (see {@link SUPPORTED_UPLOAD_EXTENSIONS}). */
+export function isSupportedUploadType(filename: string): boolean {
+  return SUPPORTED_UPLOAD_EXTENSIONS.has(path.extname(filename).toLowerCase());
+}
+
+/**
+ * True for the error S3 returns when HeadObject finds no object. HeadObject responses
+ * have no body, so the SDK reports a bare 404 as `NotFound`; GetObject uses `NoSuchKey`.
+ */
+export function isS3NotFoundError(error: unknown): boolean {
+  const err = error as { name?: string; Code?: string; $metadata?: { httpStatusCode?: number } } | null;
+  if (!err || typeof err !== 'object') return false;
+  return err.name === 'NotFound' || err.name === 'NoSuchKey' || err.Code === 'NoSuchKey'
+    || err.$metadata?.httpStatusCode === 404;
+}
+
+/** Percent-encode each segment of an S3 key for use in a URL path (keeps the slashes). */
+function encodeKeyForUrl(key: string): string {
+  return key.split('/').map(encodeURIComponent).join('/');
+}
 
 export interface S3Config {
   region: string;
@@ -22,7 +54,12 @@ export interface S3Config {
   endpoint?: string;          // For S3-compatible services like MinIO, DigitalOcean Spaces
   forcePathStyle?: boolean;   // Required for some S3-compatible services
   publicUrlBase?: string;     // Custom public URL base (e.g., CDN domain)
-  keyPrefix?: string;         // Optional prefix for all uploaded keys
+  /**
+   * Optional prefix for every key. Public methods take and return keys *relative* to it;
+   * only this class adds/strips it (see lib/s3-keys.ts). Leading/trailing slashes are
+   * ignored.
+   */
+  keyPrefix?: string;
   signedUrlExpiry?: number;   // Signed URL expiry in seconds (default: 3600)
   rateLimitConfig?: S3RateLimitConfig; // Rate limiting configuration
   /**
@@ -36,11 +73,13 @@ export interface S3Config {
 export interface UploadResult {
   success: boolean;
   url?: string;
+  /** Key relative to the configured keyPrefix (what list/info/rename/delete accept). */
   key?: string;
   error?: string;
 }
 
 export interface S3Object {
+  /** Key relative to the configured keyPrefix. */
   key: string;
   size: number;
   lastModified: Date;
@@ -67,12 +106,16 @@ export class S3Uploader {
   private rateLimiter: S3RateLimiter | null;
   /** Cleared after the bucket rejects ACLs (Object Ownership "bucket owner enforced"). */
   private aclSupported = true;
+  /** Normalised keyPrefix (no leading/trailing slash), or undefined for none. */
+  private readonly keyPrefix: string | undefined;
 
   constructor(config: S3Config) {
     this.config = {
       signedUrlExpiry: 3600, // 1 hour default
       ...config
     };
+    // Throws S3KeyError for an unusable prefix (e.g. containing "..")
+    this.keyPrefix = normalizeKeyPrefix(config.keyPrefix);
 
     // Initialize S3 client
     this.client = new S3Client({
@@ -99,6 +142,17 @@ export class S3Uploader {
       bucket: this.config.bucket,
       endpoint: this.config.endpoint 
     });
+  }
+
+  /**
+   * Validate a relative key and return the full S3 key (prefix added). The byte budget
+   * accounts for the prefix so the full key never exceeds S3's 1024-byte limit.
+   * @throws {S3KeyError} for an invalid key
+   */
+  private toFullKey(relativeKey: string): string {
+    const prefixBytes = this.keyPrefix ? Buffer.byteLength(this.keyPrefix, 'utf8') + 1 : 0;
+    const key = normalizeS3Key(relativeKey, { maxBytes: S3_MAX_KEY_BYTES - prefixBytes });
+    return joinKeyPrefix(this.keyPrefix, key);
   }
 
   /**
@@ -139,9 +193,15 @@ export class S3Uploader {
         throw new Error(`Rate limit exceeded. Try again in ${retrySeconds} seconds.`);
       }
 
-      // Generate filename
-      const filename = customFilename || this.generateFilename(originalFilename);
-      const key = this.config.keyPrefix ? `${this.config.keyPrefix}/${filename}` : filename;
+      // Generate filename (relative key) and validate it before anything is sent
+      const filename = normalizeS3Key(customFilename || this.generateFilename(originalFilename));
+      const key = this.toFullKey(filename);
+
+      // The stored name decides the Content-Type the bucket serves, so check it, not
+      // just the original attachment name.
+      if (!isSupportedUploadType(filename)) {
+        throw new Error(`File type not allowed: ${path.extname(filename) || '(no extension)'}`);
+      }
 
       // Detect content type if not provided
       if (!contentType) {
@@ -169,7 +229,7 @@ export class S3Uploader {
       return {
         success: true,
         url,
-        key
+        key: filename
       };
 
     } catch (error) {
@@ -222,19 +282,20 @@ export class S3Uploader {
    * Generate public URL for uploaded file
    */
   private generatePublicUrl(key: string): string {
+    const encodedKey = encodeKeyForUrl(key);
     if (this.config.publicUrlBase) {
       const baseUrl = this.config.publicUrlBase.replace(/\/$/, '');
-      return `${baseUrl}/${key}`;
+      return `${baseUrl}/${encodedKey}`;
     }
 
     if (this.config.endpoint) {
       // S3-compatible service
       const baseUrl = this.config.endpoint.replace(/\/$/, '');
-      return `${baseUrl}/${this.config.bucket}/${key}`;
+      return `${baseUrl}/${this.config.bucket}/${encodedKey}`;
     }
 
     // Standard AWS S3
-    return `https://${this.config.bucket}.s3.${this.config.region}.amazonaws.com/${key}`;
+    return `https://${this.config.bucket}.s3.${this.config.region}.amazonaws.com/${encodedKey}`;
   }
 
   /**
@@ -290,9 +351,7 @@ export class S3Uploader {
     try {
       // Try to upload a small test file
       const testBuffer = Buffer.from('test', 'utf8');
-      const testKey = this.config.keyPrefix 
-        ? `${this.config.keyPrefix}/test_${Date.now()}.txt`
-        : `test_${Date.now()}.txt`;
+      const testKey = joinKeyPrefix(this.keyPrefix, `test_${Date.now()}.txt`);
 
       await this.putPublicObject({
         Bucket: this.config.bucket,
@@ -321,25 +380,17 @@ export class S3Uploader {
    * Check if a file type is supported for upload
    */
   isSupportedFileType(filename: string): boolean {
-    const ext = path.extname(filename).toLowerCase();
-
-    // Supported file types - primarily images but also some common file types
-    const supportedTypes = [
-      '.jpg', '.jpeg', '.png', '.gif', '.webp', '.svg', '.bmp', '.ico', '.tiff',
-      '.pdf', '.txt', '.json', '.xml', '.zip', '.mp4', '.mp3', '.wav'
-    ];
-
-    return supportedTypes.includes(ext);
+    return isSupportedUploadType(filename);
   }
 
   /**
-   * List objects in the S3 bucket with optional prefix filtering and pagination
+   * List objects with optional (relative) prefix filtering and pagination. Returned keys
+   * are relative to keyPrefix, so they can be passed back to the other methods.
    */
   async listObjects(prefix?: string, continuationToken?: string): Promise<ListResult> {
     try {
-      const fullPrefix = this.config.keyPrefix
-        ? (prefix ? `${this.config.keyPrefix}/${prefix}` : this.config.keyPrefix)
-        : prefix;
+      // `${keyPrefix}/` (with the slash) so prefix "a" does not also list "ab/..."
+      const fullPrefix = this.keyPrefix ? `${this.keyPrefix}/${prefix ?? ''}` : prefix;
 
       const command = new ListObjectsV2Command({
         Bucket: this.config.bucket,
@@ -351,7 +402,7 @@ export class S3Uploader {
       const response = await this.client.send(command);
 
       const objects: S3Object[] = (response.Contents || []).map(obj => ({
-        key: obj.Key!,
+        key: stripKeyPrefix(this.keyPrefix, obj.Key!),
         size: obj.Size || 0,
         lastModified: obj.LastModified || new Date(),
         etag: obj.ETag || ''
@@ -376,7 +427,7 @@ export class S3Uploader {
    */
   async getObjectMetadata(key: string): Promise<ObjectMetadata> {
     try {
-      const fullKey = this.config.keyPrefix ? `${this.config.keyPrefix}/${key}` : key;
+      const fullKey = this.toFullKey(key);
 
       const command = new HeadObjectCommand({
         Bucket: this.config.bucket,
@@ -402,17 +453,32 @@ export class S3Uploader {
   }
 
   /**
+   * Whether an object exists. Only a NotFound/404 answer means "absent"; any other
+   * failure (403, network, throttling) is rethrown so callers never overwrite an object
+   * they merely could not see.
+   */
+  async objectExists(key: string): Promise<boolean> {
+    try {
+      await this.client.send(new HeadObjectCommand({ Bucket: this.config.bucket, Key: this.toFullKey(key) }));
+      return true;
+    } catch (error) {
+      if (isS3NotFoundError(error)) return false;
+      throw error;
+    }
+  }
+
+  /**
    * Rename an object by copying to new key and deleting old key
    */
   async renameObject(oldKey: string, newKey: string): Promise<void> {
     try {
-      const fullOldKey = this.config.keyPrefix ? `${this.config.keyPrefix}/${oldKey}` : oldKey;
-      const fullNewKey = this.config.keyPrefix ? `${this.config.keyPrefix}/${newKey}` : newKey;
+      const fullOldKey = this.toFullKey(oldKey);
+      const fullNewKey = this.toFullKey(newKey);
 
-      // Copy object to new key
+      // Copy object to new key. CopySource must be URL-encoded (spaces, unicode, '+').
       const copyCommand = new CopyObjectCommand({
         Bucket: this.config.bucket,
-        CopySource: `${this.config.bucket}/${fullOldKey}`,
+        CopySource: `${this.config.bucket}/${encodeKeyForUrl(fullOldKey)}`,
         Key: fullNewKey
       });
 
@@ -439,7 +505,7 @@ export class S3Uploader {
    */
   async deleteObject(key: string): Promise<void> {
     try {
-      const fullKey = this.config.keyPrefix ? `${this.config.keyPrefix}/${key}` : key;
+      const fullKey = this.toFullKey(key);
 
       const command = new DeleteObjectCommand({
         Bucket: this.config.bucket,
@@ -460,7 +526,7 @@ export class S3Uploader {
    * Get a public or signed URL for an object
    */
   async getObjectUrl(key: string, expiresIn?: number): Promise<string> {
-    const fullKey = this.config.keyPrefix ? `${this.config.keyPrefix}/${key}` : key;
+    const fullKey = this.toFullKey(key);
 
     if (expiresIn) {
       // Generate signed URL with expiration

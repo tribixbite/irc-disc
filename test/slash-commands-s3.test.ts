@@ -1,0 +1,421 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+// Record every command sent through the mocked S3 client
+const { sent, sendImpl } = vi.hoisted(() => ({
+  sent: [] as Array<{ type: string; input: Record<string, unknown> }>,
+  sendImpl: { current: async (_command: { type: string; input: Record<string, unknown> }): Promise<unknown> => Promise.resolve({}) },
+}));
+
+vi.mock('@aws-sdk/client-s3', () => {
+  const command = (type: string) =>
+    class {
+      type = type;
+      constructor(public input: Record<string, unknown>) {}
+    };
+  return {
+    S3Client: class {
+      async send(cmd: { type: string; input: Record<string, unknown> }) {
+        sent.push(cmd);
+        return sendImpl.current(cmd);
+      }
+    },
+    PutObjectCommand: command('put'),
+    DeleteObjectCommand: command('delete'),
+    ListObjectsV2Command: command('list'),
+    HeadObjectCommand: command('head'),
+    CopyObjectCommand: command('copy'),
+    GetObjectCommand: command('get'),
+  };
+});
+
+vi.mock('../lib/logger', () => ({
+  logger: { info: vi.fn(), debug: vi.fn(), warn: vi.fn(), error: vi.fn() },
+}));
+
+import { handleButtonInteraction, pmCommand, s3Command, s3ListSessions } from '../lib/slash-commands';
+import type Bot from '../lib/bot';
+import type { S3Config } from '../lib/persistence';
+
+const GUILD = 'guild-1';
+
+const s3Config: S3Config = {
+  guildId: GUILD,
+  bucket: 'b',
+  region: 'us-east-1',
+  accessKeyId: 'AKIAEXAMPLE',
+  secretAccessKey: 'secret',
+  keyPrefix: 'g1',
+  forcePathStyle: false,
+  maxFileSizeMb: 10,
+  autoShareToIRC: false,
+  createdAt: 0,
+  updatedAt: 0,
+};
+
+/** Bot stub with just what the S3 and PM commands touch. */
+function makeBot(overrides: Record<string, unknown> = {}) {
+  const persistence = {
+    getS3Config: vi.fn().mockResolvedValue(s3Config),
+    saveS3Config: vi.fn().mockResolvedValue(undefined),
+    cleanup: vi.fn().mockResolvedValue(undefined),
+    deletePMThread: vi.fn().mockResolvedValue(undefined),
+  };
+  return {
+    persistence,
+    getBridgedGuildIds: vi.fn().mockResolvedValue(new Set([GUILD])),
+    metrics: { recordCommand: vi.fn() },
+    s3KeyStore: { getOrCreate: vi.fn().mockResolvedValue(Buffer.alloc(32)), filePath: undefined },
+    pmThreads: new Map<string, string>(),
+    discord: { channels: { fetch: vi.fn().mockResolvedValue(null) } },
+    ircClient: { say: vi.fn() },
+    channelMapping: {},
+    ...overrides,
+  };
+}
+
+interface FakeInteractionOptions {
+  group?: string | null;
+  subcommand: string;
+  strings?: Record<string, string>;
+  attachment?: { name: string; size: number; url: string; contentType?: string };
+  userId?: string;
+  admin?: boolean;
+}
+
+/**
+ * Minimal CommandInteraction: tracks deferred/replied like discord.js does and records
+ * the order of acknowledgement calls in `calls`.
+ */
+function makeInteraction(opts: FakeInteractionOptions) {
+  const calls: string[] = [];
+  const interaction = {
+    guildId: GUILD,
+    commandName: 's3',
+    user: { id: opts.userId ?? 'user-1', username: 'alice', tag: 'alice#0001' },
+    channel: { id: 'chan-1' },
+    memberPermissions: { has: () => opts.admin ?? true },
+    deferred: false,
+    replied: false,
+    options: {
+      getSubcommandGroup: () => opts.group ?? null,
+      getSubcommand: () => opts.subcommand,
+      getString: (name: string) => opts.strings?.[name] ?? null,
+      getInteger: () => null,
+      getBoolean: () => null,
+      getChannel: () => null,
+      getAttachment: () => opts.attachment,
+    },
+    deferReply: vi.fn(async () => {
+      calls.push('deferReply');
+      interaction.deferred = true;
+      return Promise.resolve();
+    }),
+    reply: vi.fn(async () => {
+      calls.push('reply');
+      interaction.replied = true;
+      return Promise.resolve();
+    }),
+    editReply: vi.fn(async () => {
+      calls.push('editReply');
+      return Promise.resolve();
+    }),
+    followUp: vi.fn(async () => Promise.resolve()),
+  };
+  return { interaction, calls };
+}
+
+/** First argument of the most recent call to a mock. */
+function lastArg<T>(fn: { mock: { calls: unknown[][] } }): T {
+  return fn.mock.calls.at(-1)?.[0] as T;
+}
+
+/** Text content of the last editReply call. */
+function lastEdit(interaction: { editReply: { mock: { calls: unknown[][] } } }): string {
+  return lastArg<{ content?: string } | undefined>(interaction.editReply)?.content ?? '';
+}
+
+describe('/s3 command', () => {
+  beforeEach(() => {
+    sent.length = 0;
+    sendImpl.current = async () => Promise.resolve({});
+    vi.stubGlobal('fetch', vi.fn(async () => Promise.resolve(new Response('data'))));
+  });
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('defers before reading (and decrypting) the guild config', async () => {
+    const bot = makeBot();
+    const order: string[] = [];
+    bot.persistence.getS3Config.mockImplementation(async () => {
+      order.push('getS3Config');
+      return Promise.resolve(s3Config);
+    });
+    const { interaction, calls } = makeInteraction({ group: 'files', subcommand: 'list' });
+    interaction.deferReply.mockImplementation(async () => {
+      order.push('deferReply');
+      calls.push('deferReply');
+      interaction.deferred = true;
+      return Promise.resolve();
+    });
+
+    await s3Command.execute(interaction as never, bot as unknown as Bot);
+
+    expect(order).toEqual(['deferReply', 'getS3Config']);
+    expect(interaction.reply).not.toHaveBeenCalled();
+  });
+
+  it('refuses non-admins without deferring', async () => {
+    const bot = makeBot();
+    const { interaction } = makeInteraction({ group: 'files', subcommand: 'list', admin: false });
+    await s3Command.execute(interaction as never, bot as unknown as Bot);
+    expect(interaction.deferReply).not.toHaveBeenCalled();
+    expect(interaction.reply).toHaveBeenCalledWith(expect.objectContaining({ ephemeral: true }));
+    expect(bot.persistence.getS3Config).not.toHaveBeenCalled();
+  });
+
+  it('edits the deferred reply when a handler throws', async () => {
+    const bot = makeBot();
+    bot.persistence.getS3Config.mockRejectedValue(new Error('decrypt failed'));
+    const { interaction } = makeInteraction({ group: 'files', subcommand: 'list' });
+    await s3Command.execute(interaction as never, bot as unknown as Bot);
+    expect(lastEdit(interaction)).toBe('❌ Error: decrypt failed');
+    expect(interaction.followUp).not.toHaveBeenCalled();
+  });
+
+  describe('files upload', () => {
+    const attachment = { name: 'cat.png', size: 10, url: 'https://cdn.discordapp.com/cat.png', contentType: 'image/png' };
+    // The upload rate limit (5 per 10 min) is per user and module-global: one user per test
+    let uploader = 0;
+    const upload = (opts: Omit<FakeInteractionOptions, 'subcommand'>) =>
+      makeInteraction({ group: 'files', subcommand: 'upload', attachment, userId: `uploader-${++uploader}`, ...opts });
+
+    it('uploads under the prefix and reports the relative key', async () => {
+      sendImpl.current = async (cmd) =>
+        cmd.type === 'head'
+          ? Promise.reject(Object.assign(new Error('NotFound'), { name: 'NotFound', $metadata: { httpStatusCode: 404 } }))
+          : Promise.resolve({});
+      const { interaction } = upload({ strings: { folder: '/pics/' } });
+      await s3Command.execute(interaction as never, makeBot() as unknown as Bot);
+
+      expect(sent.map((c) => [c.type, c.input.Key])).toEqual([
+        ['head', 'g1/pics/cat.png'],
+        ['put', 'g1/pics/cat.png'],
+      ]);
+      const embed = lastArg<{ embeds: Array<{ fields: Array<{ name: string; value: string }> }> }>(interaction.editReply).embeds[0];
+      expect(embed.fields.find((f) => f.name === 'Key')?.value).toBe('pics/cat.png');
+    });
+
+    it.each(['evil.svg', 'page.html', 'noextension'])('rejects disallowed file type %s', async (name) => {
+      const { interaction } = upload({ strings: { name } });
+      await s3Command.execute(interaction as never, makeBot() as unknown as Bot);
+      expect(lastEdit(interaction)).toMatch(/is not allowed/);
+      expect(sent).toHaveLength(0);
+      expect(fetch).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ['folder', '../other-guild'],
+      ['folder', 'a\\b'],
+      ['name', 'x\u0000.png'],
+    ])('rejects unsafe %s %j', async (option, value) => {
+      const { interaction } = upload({ strings: { [option]: value } });
+      await s3Command.execute(interaction as never, makeBot() as unknown as Bot);
+      expect(lastEdit(interaction)).toMatch(/^❌ Error: The (folder|file name)/);
+      expect(sent).toHaveLength(0);
+    });
+
+    it('does not overwrite when the existence probe fails with 403', async () => {
+      sendImpl.current = async (cmd) =>
+        cmd.type === 'head'
+          ? Promise.reject(Object.assign(new Error('Forbidden'), { name: 'Forbidden', $metadata: { httpStatusCode: 403 } }))
+          : Promise.resolve({});
+      const { interaction } = upload({});
+      await s3Command.execute(interaction as never, makeBot() as unknown as Bot);
+      expect(sent.map((c) => c.type)).toEqual(['head']);
+      expect(lastEdit(interaction)).toBe('❌ Error: Forbidden');
+    });
+
+    it('renames instead of overwriting an existing object', async () => {
+      const { interaction } = upload({});
+      await s3Command.execute(interaction as never, makeBot() as unknown as Bot);
+      const put = sent.find((c) => c.type === 'put');
+      expect(put?.input.Key).toMatch(/^g1\/cat_\d+\.png$/);
+    });
+  });
+
+  it('files info/delete use listed (relative) keys without doubling the prefix', async () => {
+    const { interaction } = makeInteraction({ group: 'files', subcommand: 'info', strings: { key: 'pics/cat.png' } });
+    await s3Command.execute(interaction as never, makeBot() as unknown as Bot);
+    expect(sent.map((c) => c.input.Key)).toEqual(['g1/pics/cat.png']);
+  });
+
+  it('files rename refuses a disallowed target type', async () => {
+    const { interaction } = makeInteraction({ group: 'files', subcommand: 'rename', strings: { old_key: 'a.png', new_key: 'a.svg' } });
+    await s3Command.execute(interaction as never, makeBot() as unknown as Bot);
+    expect(lastEdit(interaction)).toMatch(/not allowed/);
+    expect(sent).toHaveLength(0);
+  });
+
+  describe('config set', () => {
+    const base = { bucket: 'b', region: 'us-east-1', access_key_id: 'AKIA', secret_access_key: 's' };
+
+    it.each([
+      ['http://s3.example.com', /https/],
+      ['https://127.0.0.1:9000', /private/],
+      ['https://169.254.169.254', /private/],
+      ['https://localhost', /local name/],
+    ])('rejects endpoint %s without saving', async (endpoint, message) => {
+      const bot = makeBot();
+      const { interaction } = makeInteraction({ group: 'config', subcommand: 'set', strings: { ...base, endpoint } });
+      await s3Command.execute(interaction as never, bot as unknown as Bot);
+      expect(lastEdit(interaction)).toMatch(message);
+      expect(bot.persistence.saveS3Config).not.toHaveBeenCalled();
+      expect(sent).toHaveLength(0);
+    });
+
+    it('rejects an unsafe key prefix without saving', async () => {
+      const bot = makeBot();
+      const { interaction } = makeInteraction({ group: 'config', subcommand: 'set', strings: { ...base, key_prefix: '../x' } });
+      await s3Command.execute(interaction as never, bot as unknown as Bot);
+      expect(lastEdit(interaction)).toMatch(/key prefix/);
+      expect(bot.persistence.saveS3Config).not.toHaveBeenCalled();
+    });
+
+    it('saves the normalised prefix and folder', async () => {
+      const bot = makeBot();
+      const { interaction } = makeInteraction({
+        group: 'config', subcommand: 'set', strings: { ...base, key_prefix: '/uploads/', default_folder: 'misc/' },
+      });
+      await s3Command.execute(interaction as never, bot as unknown as Bot);
+      expect(bot.persistence.saveS3Config).toHaveBeenCalledWith(expect.objectContaining({ keyPrefix: 'uploads', defaultFolder: 'misc' }));
+    });
+  });
+});
+
+describe('/s3 files list pagination', () => {
+  const page = (keys: string[], next?: string) => async (cmd: { type: string }) =>
+    Promise.resolve(cmd.type === 'list'
+      ? { Contents: keys.map((k) => ({ Key: `g1/${k}`, Size: 1 })), IsTruncated: !!next, NextContinuationToken: next }
+      : {});
+
+  beforeEach(() => {
+    sent.length = 0;
+  });
+
+  /** Run /s3 files list and return the customId of its Next button. */
+  async function listFirstPage(prefix?: string): Promise<string> {
+    // Long token with underscores, which broke the old `_`-split customId format
+    sendImpl.current = page(['a_1.png'], 'token_with_underscores_'.repeat(10));
+    const { interaction } = makeInteraction({ group: 'files', subcommand: 'list', strings: prefix ? { prefix } : {} });
+    await s3Command.execute(interaction as never, makeBot() as unknown as Bot);
+    const payload = lastArg<{ components: Array<{ components: Array<{ customId: string }> }> }>(interaction.editReply);
+    return payload.components[0].components[0].customId;
+  }
+
+  function makeButton(customId: string, userId = 'user-1') {
+    const button = {
+      customId,
+      guildId: GUILD,
+      user: { id: userId },
+      deferred: false,
+      replied: false,
+      reply: vi.fn(async () => Promise.resolve()),
+      deferUpdate: vi.fn(async () => {
+        button.deferred = true;
+        return Promise.resolve();
+      }),
+      editReply: vi.fn(async () => Promise.resolve()),
+      followUp: vi.fn(async () => Promise.resolve()),
+    };
+    return button;
+  }
+
+  it('uses a short customId and fetches the next page with the stored token and prefix', async () => {
+    const customId = await listFirstPage('my_folder/');
+    expect(customId).toMatch(/^s3_list_next:[A-Za-z0-9_-]+$/);
+    expect(customId.length).toBeLessThanOrEqual(100);
+
+    sent.length = 0;
+    sendImpl.current = page(['my_folder/b.png']);
+    const button = makeButton(customId);
+    await handleButtonInteraction(button as never, makeBot() as unknown as Bot);
+
+    expect(button.deferUpdate).toHaveBeenCalled();
+    expect(sent[0].input).toMatchObject({
+      Prefix: 'g1/my_folder/',
+      ContinuationToken: 'token_with_underscores_'.repeat(10),
+    });
+    const embed = lastArg<{ embeds: Array<{ footer: { text: string } }> }>(button.editReply).embeds[0];
+    expect(embed.footer.text).toBe('Page 2 - End of list');
+  });
+
+  it('only lets the user who ran the command page through it', async () => {
+    const customId = await listFirstPage();
+    const button = makeButton(customId, 'someone-else');
+    await handleButtonInteraction(button as never, makeBot() as unknown as Bot);
+    expect(button.deferUpdate).not.toHaveBeenCalled();
+    expect(button.reply).toHaveBeenCalledWith(expect.objectContaining({ ephemeral: true, content: expect.stringMatching(/Only the person/) }));
+  });
+
+  it.each([
+    's3_list_next:unknownid',
+    's3_list_next_oldtoken_prefix', // pre-upgrade buttons
+  ])('answers %s as expired', async (customId) => {
+    const button = makeButton(customId);
+    await handleButtonInteraction(button as never, makeBot() as unknown as Bot);
+    expect(button.reply).toHaveBeenCalledWith({ content: '⌛ This list has expired, run `/s3 files list` again.', ephemeral: true });
+    expect(button.deferUpdate).not.toHaveBeenCalled();
+  });
+
+  it('still leaves delete confirmations to their collector', async () => {
+    const button = makeButton('s3_delete_confirm');
+    await handleButtonInteraction(button as never, makeBot() as unknown as Bot);
+    expect(button.reply).not.toHaveBeenCalled();
+    expect(button.deferUpdate).not.toHaveBeenCalled();
+  });
+
+  it('keeps the session store bounded', () => {
+    expect(s3ListSessions.size).toBeLessThanOrEqual(500);
+  });
+});
+
+describe('/irc-pm', () => {
+  it('defers before the DB work of cleanup', async () => {
+    const bot = makeBot();
+    const order: string[] = [];
+    bot.persistence.cleanup.mockImplementation(async () => {
+      order.push('cleanup');
+      return Promise.resolve();
+    });
+    const { interaction, calls } = makeInteraction({ subcommand: 'cleanup' });
+    interaction.deferReply.mockImplementation(async () => {
+      order.push('deferReply');
+      calls.push('deferReply');
+      interaction.deferred = true;
+      return Promise.resolve();
+    });
+    await pmCommand.execute(interaction as never, bot as unknown as Bot);
+    expect(order).toEqual(['deferReply', 'cleanup']);
+    expect(lastEdit(interaction)).toBe('✅ PM thread cleanup completed.');
+  });
+
+  it('defers before closing a thread and reports through the deferred reply', async () => {
+    const bot = makeBot();
+    bot.pmThreads.set('bob', 'thread-1');
+    const { interaction, calls } = makeInteraction({ subcommand: 'close', strings: { nickname: 'Bob' } });
+    await pmCommand.execute(interaction as never, bot as unknown as Bot);
+    expect(calls[0]).toBe('deferReply');
+    expect(bot.persistence.deletePMThread).toHaveBeenCalledWith('Bob');
+    expect(lastEdit(interaction)).toBe('✅ Closed PM thread for Bob.');
+    expect(interaction.reply).not.toHaveBeenCalled();
+  });
+
+  it('shows the generic error in the deferred reply when the DB fails', async () => {
+    const bot = makeBot();
+    bot.persistence.cleanup.mockRejectedValue(new Error('SQLITE_BUSY'));
+    const { interaction } = makeInteraction({ subcommand: 'cleanup' });
+    await pmCommand.execute(interaction as never, bot as unknown as Bot);
+    expect(lastEdit(interaction)).toBe('❌ Failed to execute PM command.');
+  });
+});
