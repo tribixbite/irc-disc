@@ -60,6 +60,48 @@ export interface IRCChannelListItem {
   modes?: string[];
 }
 
+/**
+ * A protocol message as irc-upd's `parseMessage` builds it and passes to the client's
+ * `'raw'` event.
+ *
+ * irc-upd rewrites `command` to a symbolic name for every numeric it knows
+ * (`311` -> `rpl_whoisuser`, see `irc-upd/lib/codes.js`) and keeps the original token in
+ * `rawCommand`. Numerics missing from that table (e.g. `330` RPL_WHOISACCOUNT) keep the
+ * number in both fields, so numeric dispatch must use `rawCommand`.
+ */
+export interface IrcRawMessage {
+  prefix?: string;
+  nick?: string;
+  user?: string;
+  host?: string;
+  /** Set when the prefix is a server name rather than a nick!user@host mask. */
+  server?: string;
+  /** Symbolic name for known numerics (`rpl_whoisuser`), otherwise the raw token. */
+  command: string;
+  /** The command token exactly as received (`311`, `PRIVMSG`, ...). */
+  rawCommand?: string;
+  commandType?: string;
+  args?: string[];
+}
+
+/** A WHO query waiting for its RPL_ENDOFWHO. */
+interface PendingWhoRequest {
+  pattern: string;
+  resolve: (users: IRCUserInfo[]) => void;
+  timeout: NodeJS.Timeout;
+  users: IRCUserInfo[];
+}
+
+/** A LIST query waiting for its RPL_LISTEND. */
+interface PendingListRequest {
+  resolve: (channels: IRCChannelListItem[]) => void;
+  timeout: NodeJS.Timeout;
+  channels: IRCChannelListItem[];
+  maxChannels: number;
+  /** Set once the cap was hit, so the warning is logged once per query. */
+  truncated: boolean;
+}
+
 export interface IRCUserManagerConfig {
   enableWhois?: boolean; // Whether to automatically request WHOIS info (default: false)
   whoisTimeout?: number; // Timeout for WHOIS requests in ms (default: 5000)
@@ -72,14 +114,22 @@ export class IRCUserManager {
   private ircClient: IRCClient;
   private userInfoRequests: Map<string, NodeJS.Timeout> = new Map();
   private pendingWhoisRequests: Set<string> = new Set();
-  private pendingWhoRequests: Map<string, { resolve: (users: IRCUserInfo[]) => void; timeout: NodeJS.Timeout; users: IRCUserInfo[] }> = new Map();
-  private pendingListRequests: Map<string, { resolve: (channels: IRCChannelListItem[]) => void; timeout: NodeJS.Timeout; channels: IRCChannelListItem[]; maxChannels: number }> = new Map();
+  /**
+   * Outstanding WHO queries in send order. A server answers one client's commands in
+   * order, so RPL_WHOREPLY lines belong to the oldest outstanding query.
+   */
+  private pendingWhoRequests: PendingWhoRequest[] = [];
+  /** Outstanding LIST queries in send order (same ordering argument as WHO). */
+  private pendingListRequests: PendingListRequest[] = [];
   private whoisQueue: ResponseAwareWhoisQueue;
   private enableWhois: boolean;
 
   constructor(ircClient: IRCClient, config: IRCUserManagerConfig = {}) {
     this.ircClient = ircClient;
     this.enableWhois = config.enableWhois ?? false; // Disabled by default to prevent spam
+    // TODO: ResponseAwareWhoisQueue waits for an 'rpl_endofwhois' client event, which
+    // irc-upd 0.11 never emits (it emits 'whois' on 318, and 'raw' for every line), so each
+    // queued WHOIS currently advances only after whoisTimeout. Fix in that class.
     this.whoisQueue = new ResponseAwareWhoisQueue(ircClient, config.whoisTimeout ?? 5000);
     this.serverInfo = {
       name: '',
@@ -102,7 +152,7 @@ export class IRCUserManager {
 
   private setupEventHandlers(): void {
     // Handle server capabilities and features
-    this.ircClient.on('raw', (message) => {
+    this.ircClient.on('raw', (message: IrcRawMessage) => {
       this.handleRawMessage(message);
     });
 
@@ -142,55 +192,63 @@ export class IRCUserManager {
     });
   }
 
-  private handleRawMessage(message: { command: string; args?: string[]; server?: string }): void {
-    const command = message.command;
+  /**
+   * Dispatch a parsed protocol message by its numeric.
+   *
+   * Switches on `rawCommand`, not `command`: irc-upd replaces `command` with a symbolic
+   * name for known numerics, so a switch on `'311'` etc. never matched and WHO/LIST
+   * queries could only end by timeout.
+   *
+   * RPL_NAMREPLY (353) is deliberately not handled here: a NAMES reply may span several
+   * 353 lines, and irc-upd already accumulates them and emits one `'names'` event on
+   * RPL_ENDOFNAMES (366), which `handleNamesResponse` consumes. Rebuilding the channel
+   * from each 353 chunk would briefly drop every user not in that chunk.
+   */
+  private handleRawMessage(message: IrcRawMessage): void {
+    const numeric = message.rawCommand ?? message.command;
     const params = message.args || [];
 
-    switch (command) {
+    switch (numeric) {
+      case '001': // RPL_WELCOME
+        this.serverInfo.name = message.server || '';
+        break;
+
       case '005': // RPL_ISUPPORT - Server capabilities
         this.parseServerCapabilities(params);
         break;
-      
+
       case '311': // RPL_WHOISUSER
         this.parseWhoisUser(params);
         break;
-      
+
       case '312': // RPL_WHOISSERVER
         this.parseWhoisServer(params);
         break;
-      
+
       case '313': // RPL_WHOISOPERATOR
         this.parseWhoisOperator(params);
         break;
-      
+
       case '317': // RPL_WHOISIDLE
         this.parseWhoisIdle(params);
         break;
-      
+
       case '319': // RPL_WHOISCHANNELS
         this.parseWhoisChannels(params);
         break;
-      
+
       case '330': // RPL_WHOISACCOUNT (services account)
         this.parseWhoisAccount(params);
         break;
-      
+
       case '671': // RPL_WHOISSECURE (SSL connection)
         this.parseWhoisSecure(params);
         break;
-      
+
       case '318': // RPL_ENDOFWHOIS
         this.handleEndOfWhois(params);
         break;
 
-      case '353': // RPL_NAMREPLY - Names list
-        this.parseNamesReply(params);
-        break;
-      
-      case '366': // RPL_ENDOFNAMES
-        // Names list complete
-        break;
-      
       case '367': // RPL_BANLIST
         this.parseBanList(params);
         break;
@@ -198,7 +256,7 @@ export class IRCUserManager {
       case '352': // RPL_WHOREPLY
         this.parseWhoReply(params);
         break;
-      
+
       case '315': // RPL_ENDOFWHO
         this.handleEndOfWho(params);
         break;
@@ -206,19 +264,21 @@ export class IRCUserManager {
       case '322': // RPL_LIST
         this.parseListReply(params);
         break;
-      
+
       case '323': // RPL_LISTEND
         this.handleEndOfList();
-        break;
-
-      case '001': // RPL_WELCOME
-        this.serverInfo.name = message.server || '';
         break;
     }
   }
 
+  /**
+   * Parse RPL_ISUPPORT: `<me> TOKEN[=value]... :are supported by this server`.
+   * The first arg is our nick and the trailing human-readable text contains spaces, which
+   * no ISUPPORT token can, so both are skipped.
+   */
   private parseServerCapabilities(params: string[]): void {
-    for (const param of params.slice(1)) { // Skip the nick parameter
+    for (const param of params.slice(1)) {
+      if (param.length === 0 || param.includes(' ')) continue;
       if (param.includes('=')) {
         const [key, value] = param.split('=', 2);
         this.serverInfo.supportedFeatures.set(key, value);
@@ -341,44 +401,22 @@ export class IRCUserManager {
     logger.debug(`Completed WHOIS for ${nick}`);
   }
 
-  private parseNamesReply(params: string[]): void {
-    if (params.length < 4) return;
-    const [, , channelName, namesStr] = params;
-    
-    this.handleNamesResponse(channelName, this.parseNamesString(namesStr));
-  }
-
-  private parseNamesString(namesStr: string): Record<string, string> {
-    const result: Record<string, string> = {};
-    const names = namesStr.split(' ').filter(name => name.trim());
-    
-    for (const name of names) {
-      const trimmed = name.trim();
-      if (trimmed) {
-        // Extract mode prefix and nick
-        const modeMatch = trimmed.match(/^([@+%&~]*)(.+)$/);
-        if (modeMatch) {
-          const [, modes, nick] = modeMatch;
-          result[nick] = modes || '';
-        }
-      }
-    }
-    
-    return result;
-  }
-
   private parseBanList(params: string[]): void {
     // Handle ban list if needed for comprehensive channel info
     if (params.length < 4) return;
     // Implementation can be added if ban list tracking is needed
   }
 
+  /**
+   * Parse RPL_WHOREPLY:
+   * `<me> <channel|*> <user> <host> <server> <nick> <flags> :<hopcount> <realname>`.
+   */
   private parseWhoReply(params: string[]): void {
-    // WHO reply format: nick channel username host server nick flags :realname
     if (params.length < 8) return;
-    
-    const [, , username, hostname, server, nick, flags, ...realnameArray] = params;
-    const realname = realnameArray.join(' ').replace(/^:/, '');
+
+    const [, , username, hostname, server, nick, flags, hopsAndRealname] = params;
+    // The trailing parameter starts with the hop count, which is not part of the realname
+    const realname = hopsAndRealname.replace(/^\d+\s*/, '');
     
     let user = this.users.get(nick.toLowerCase());
     if (!user) {
@@ -397,64 +435,67 @@ export class IRCUserManager {
     user.isAway = flags.includes('G');
     user.isOperator = flags.includes('*');
     
-    // Add to any pending WHO requests
-    for (const [, request] of this.pendingWhoRequests.entries()) {
-      if (!request.users.find(u => u.nick.toLowerCase() === nick.toLowerCase())) {
-        request.users.push({ ...user });
-      }
+    // Attribute the reply to the oldest outstanding WHO query (replies arrive in order)
+    const request = this.pendingWhoRequests[0];
+    if (request && !request.users.some(u => u.nick.toLowerCase() === nick.toLowerCase())) {
+      request.users.push({ ...user, channels: [...user.channels], modes: [...user.modes] });
     }
 
     logger.debug(`Updated user info from WHO: ${nick}`, { username, hostname, server });
   }
 
+  /**
+   * Handle RPL_ENDOFWHO: `<me> <mask> :End of /WHO list.`
+   *
+   * Resolves the query whose pattern matches the echoed mask (servers may change its
+   * case), falling back to the oldest outstanding query because replies are ordered.
+   */
   private handleEndOfWho(params: string[]): void {
-    if (params.length < 3) return;
-    const [, target] = params;
-    
-    // Resolve any pending WHO requests for this target
-    const request = this.pendingWhoRequests.get(target);
-    if (request) {
-      clearTimeout(request.timeout);
-      request.resolve(request.users);
-      this.pendingWhoRequests.delete(target);
-      logger.debug(`Completed WHO request for ${target}, found ${request.users.length} users`);
-    }
+    if (params.length < 2) return;
+    const target = params[1];
+
+    let index = this.pendingWhoRequests.findIndex(
+      r => r.pattern.toLowerCase() === target.toLowerCase(),
+    );
+    if (index === -1) index = 0;
+    const request = this.pendingWhoRequests[index];
+    if (!request) return;
+
+    this.pendingWhoRequests.splice(index, 1);
+    clearTimeout(request.timeout);
+    request.resolve(request.users);
+    logger.debug(`Completed WHO request for ${request.pattern}, found ${request.users.length} users`);
   }
 
+  /**
+   * Parse RPL_LIST: `<me> <channel> <visible-count> :<topic>`.
+   * irc-upd drops an empty trailing parameter, so a channel without a topic has 3 args.
+   */
   private parseListReply(params: string[]): void {
-    // LIST reply format: channel user_count :topic
-    if (params.length < 4) return;
-    
-    const [, channelName, userCountStr, ...topicArray] = params;
-    const topic = topicArray.join(' ').replace(/^:/, '');
+    if (params.length < 3) return;
+
+    const [, channelName, userCountStr, topic = ''] = params;
     const userCount = parseInt(userCountStr, 10) || 0;
-    
-    const listItem: IRCChannelListItem = {
-      name: channelName,
-      userCount,
-      topic: topic || undefined
-    };
-    
-    // Add to any pending LIST requests (with safety limit)
-    for (const [, request] of this.pendingListRequests.entries()) {
-      if (request.channels.length < request.maxChannels) {
-        request.channels.push(listItem);
-      } else if (request.channels.length === request.maxChannels) {
-        logger.warn(`LIST request reached maximum channel limit of ${request.maxChannels}. Further channels will be ignored.`);
-      }
+
+    // Attribute the reply to the oldest outstanding LIST query (with a safety limit)
+    const request = this.pendingListRequests[0];
+    if (!request) return;
+
+    if (request.channels.length < request.maxChannels) {
+      request.channels.push({ name: channelName, userCount, topic: topic || undefined });
+    } else if (!request.truncated) {
+      request.truncated = true;
+      logger.warn(`LIST request reached maximum channel limit of ${request.maxChannels}. Further channels will be ignored.`);
     }
-    
-    logger.debug(`Added channel to LIST: ${channelName} (${userCount} users)`);
   }
 
+  /** Handle RPL_LISTEND: resolve the oldest outstanding LIST query. */
   private handleEndOfList(): void {
-    // Resolve all pending LIST requests
-    for (const [requestId, request] of this.pendingListRequests.entries()) {
-      clearTimeout(request.timeout);
-      request.resolve(request.channels);
-      this.pendingListRequests.delete(requestId);
-      logger.debug(`Completed LIST request, found ${request.channels.length} channels`);
-    }
+    const request = this.pendingListRequests.shift();
+    if (!request) return;
+    clearTimeout(request.timeout);
+    request.resolve(request.channels);
+    logger.debug(`Completed LIST request, found ${request.channels.length} channels`);
   }
 
   private handleUserJoin(channelName: string, nick: string): void {
@@ -755,61 +796,61 @@ export class IRCUserManager {
   }
 
   /**
-   * Execute WHO command to find users matching a pattern
+   * Execute WHO command to find users matching a pattern.
+   * Resolves on RPL_ENDOFWHO; rejects after 30 seconds without one.
    */
   public async whoQuery(pattern: string): Promise<IRCUserInfo[]> {
     return new Promise((resolve, reject) => {
-      const timeout = setTimeout(() => {
-        this.pendingWhoRequests.delete(pattern);
-        reject(new Error(`WHO query timeout for pattern: ${pattern}`));
-      }, 30000); // 30 second timeout
-
-      this.pendingWhoRequests.set(pattern, {
+      const request: PendingWhoRequest = {
+        pattern,
         resolve,
-        timeout,
-        users: []
-      });
+        users: [],
+        timeout: setTimeout(() => {
+          this.removePending(this.pendingWhoRequests, request);
+          reject(new Error(`WHO query timeout for pattern: ${pattern}`));
+        }, 30000),
+      };
+      this.pendingWhoRequests.push(request);
 
-      // Send WHO command
       this.ircClient.send('WHO', pattern);
       logger.debug(`Sent WHO command for pattern: ${pattern}`);
     });
   }
 
   /**
-   * Execute LIST command to discover channels
+   * Execute LIST command to discover channels.
+   * Resolves on RPL_LISTEND; rejects after 60 seconds without one.
    */
   public async listChannels(pattern?: string): Promise<IRCChannelListItem[]> {
     return new Promise((resolve, reject) => {
-      const requestId = `list_${Date.now()}_${Math.random()}`;
       const MAX_CHANNELS_TO_STORE = 10000; // Safety limit to prevent memory exhaustion
-      
-      const timeout = setTimeout(() => {
-        this.pendingListRequests.delete(requestId);
-        reject(new Error(`LIST query timeout${pattern ? ` for pattern: ${pattern}` : ''}`));
-      }, 60000); // 60 second timeout (LIST can be slow)
 
-      this.pendingListRequests.set(requestId, {
+      const request: PendingListRequest = {
         resolve,
-        timeout,
         channels: [],
-        maxChannels: MAX_CHANNELS_TO_STORE
-      });
+        maxChannels: MAX_CHANNELS_TO_STORE,
+        truncated: false,
+        timeout: setTimeout(() => {
+          this.removePending(this.pendingListRequests, request);
+          reject(new Error(`LIST query timeout${pattern ? ` for pattern: ${pattern}` : ''}`));
+        }, 60000), // LIST can be slow on large networks
+      };
+      this.pendingListRequests.push(request);
 
-      // Add a check to prevent unbounded LIST queries
-      if (!pattern) {
-        logger.warn('Executing LIST command without a pattern. This can be memory-intensive on large networks.');
-      }
-
-      // Send LIST command
       if (pattern) {
         this.ircClient.send('LIST', pattern);
         logger.debug(`Sent LIST command for pattern: ${pattern}`);
       } else {
+        logger.warn('Executing LIST command without a pattern. This can be memory-intensive on large networks.');
         this.ircClient.send('LIST');
-        logger.debug('Sent LIST command for all channels');
       }
     });
+  }
+
+  /** Remove a timed-out request from its queue so later replies are not attributed to it. */
+  private removePending<T>(queue: T[], request: T): void {
+    const index = queue.indexOf(request);
+    if (index !== -1) queue.splice(index, 1);
   }
 
   /**
