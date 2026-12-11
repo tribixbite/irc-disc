@@ -66,12 +66,13 @@ history of this file (`git log -p WORKING.md`).
 ## Open
 
 ### P2
-- [ ] Owner decision: HTML on S3. Since 1.4.0 `.html`/`.htm`/`.svg`/`.xml` and extensionless
-      names are refused (stored XSS on a public bucket); 1.3.9 stored them as
-      `application/octet-stream`, so browsers downloaded them. To render HTML, either an
-      opt-in per-guild flag (only safe on a bucket/CDN origin with nothing else on it), or
-      serve as `text/plain`. Fixed 2026-12-11: Content-Type no longer taken from Discord's
-      sender-controlled `attachment.contentType` (bridged uploads), see CHANGELOG.
+- [x] HTML on S3 (2026-12-11): owner chose a per-guild opt-in, `/s3 config allow_html`
+      (text/html; charset=utf-8). Content-Type now always follows the extension (bridged
+      uploads used Discord's sender-controlled type); rename resets type + public-read.
+      Pushed but not released to npm (CHANGELOG Unreleased). The live bot needs the
+      Railway deploy from `main`; slash commands re-register on startup.
+      Not done: extensionless names (`agents-termux`) stay refused (no type to serve);
+      objects uploaded before stay `application/octet-stream` until re-uploaded.
 - [ ] Rate-limit rejections: bot.ts replies (DM / IRC PM) to every rejected message, so a
       flooding IRC user makes the bot flood back. Reply once per penalty instead. bot.ts
       also classifies rejections by substring of the reason text (TODO in rate-limiter.ts:

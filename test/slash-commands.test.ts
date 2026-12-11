@@ -54,7 +54,7 @@ describe('Slash Commands', () => {
     const configGroup = data.options!.find((opt) => opt.name === 'config');
     expect(configGroup).toBeDefined();
     expect(configGroup!.type).toBe('SUB_COMMAND_GROUP');
-    expect(configGroup!.options).toHaveLength(4); // set, view, test, remove
+    expect(configGroup!.options).toHaveLength(5); // set, allow_html, view, test, remove
 
     // Check files subcommand group
     const filesGroup = data.options!.find((opt) => opt.name === 'files');

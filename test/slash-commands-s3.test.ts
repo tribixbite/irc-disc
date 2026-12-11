@@ -48,6 +48,7 @@ const s3Config: S3Config = {
   forcePathStyle: false,
   maxFileSizeMb: 10,
   autoShareToIRC: false,
+  allowHtml: false,
   createdAt: 0,
   updatedAt: 0,
 };
@@ -77,6 +78,7 @@ interface FakeInteractionOptions {
   group?: string | null;
   subcommand: string;
   strings?: Record<string, string>;
+  booleans?: Record<string, boolean>;
   attachment?: { name: string; size: number; url: string; contentType?: string };
   userId?: string;
   admin?: boolean;
@@ -101,7 +103,7 @@ function makeInteraction(opts: FakeInteractionOptions) {
       getSubcommand: () => opts.subcommand,
       getString: (name: string) => opts.strings?.[name] ?? null,
       getInteger: () => null,
-      getBoolean: () => null,
+      getBoolean: (name: string) => opts.booleans?.[name] ?? null,
       getChannel: () => null,
       getAttachment: () => opts.attachment,
     },
@@ -248,6 +250,66 @@ describe('/s3 command', () => {
     const { interaction } = makeInteraction({ group: 'files', subcommand: 'info', strings: { key: 'pics/cat.png' } });
     await s3Command.execute(interaction as never, makeBot() as unknown as Bot);
     expect(sent.map((c) => c.input.Key)).toEqual(['g1/pics/cat.png']);
+  });
+
+  describe('HTML opt-in', () => {
+    const notFound = async (cmd: { type: string }) =>
+      cmd.type === 'head'
+        ? Promise.reject(Object.assign(new Error('NotFound'), { name: 'NotFound', $metadata: { httpStatusCode: 404 } }))
+        : Promise.resolve({});
+    const htmlBot = () => {
+      const bot = makeBot();
+      bot.persistence.getS3Config.mockResolvedValue({ ...s3Config, allowHtml: true });
+      return bot;
+    };
+
+    it.each(['page.html', 'page.HTM'])('uploads %s as text/html when the guild allows HTML', async (name) => {
+      sendImpl.current = notFound;
+      const { interaction } = makeInteraction({
+        group: 'files', subcommand: 'upload', strings: { name },
+        attachment: { name: 'x.bin', size: 10, url: 'https://cdn.example/x', contentType: 'application/octet-stream' },
+      });
+      await s3Command.execute(interaction as never, htmlBot() as unknown as Bot);
+      const put = sent.find((c) => c.type === 'put');
+      expect(put?.input).toMatchObject({ Key: `g1/${name}`, ContentType: 'text/html; charset=utf-8' });
+    });
+
+    it('still refuses SVG and extensionless names with HTML allowed', async () => {
+      for (const name of ['evil.svg', 'noextension']) {
+        const { interaction } = makeInteraction({
+          group: 'files', subcommand: 'upload', strings: { name },
+          attachment: { name: 'x', size: 10, url: 'https://cdn.example/x' },
+        });
+        await s3Command.execute(interaction as never, htmlBot() as unknown as Bot);
+        expect(lastEdit(interaction)).toMatch(/is not allowed\. Allowed: .*HTML/);
+      }
+      expect(sent).toHaveLength(0);
+    });
+
+    it('allow_html saves the flag without touching the rest of the config', async () => {
+      const bot = makeBot();
+      const { interaction } = makeInteraction({ group: 'config', subcommand: 'allow_html', booleans: { enabled: true } });
+      await s3Command.execute(interaction as never, bot as unknown as Bot);
+      expect(bot.persistence.saveS3Config).toHaveBeenCalledWith({ ...s3Config, allowHtml: true, updatedAt: expect.any(Number) });
+      expect(lastEdit(interaction)).toMatch(/HTML uploads allowed/);
+    });
+
+    it('config set keeps the stored allow_html choice', async () => {
+      const bot = htmlBot();
+      const { interaction } = makeInteraction({
+        group: 'config', subcommand: 'set', strings: { bucket: 'b', region: 'us-east-1', access_key_id: 'AKIA', secret_access_key: 's' },
+      });
+      await s3Command.execute(interaction as never, bot as unknown as Bot);
+      expect(bot.persistence.saveS3Config).toHaveBeenCalledWith(expect.objectContaining({ allowHtml: true }));
+    });
+
+    it('rename sets Content-Type and public-read from the new name', async () => {
+      const { interaction } = makeInteraction({ group: 'files', subcommand: 'rename', strings: { old_key: 'page.html', new_key: 'page.txt' } });
+      await s3Command.execute(interaction as never, htmlBot() as unknown as Bot);
+      expect(sent.find((c) => c.type === 'copy')?.input).toMatchObject({
+        CopySource: 'b/g1/page.html', Key: 'g1/page.txt', MetadataDirective: 'REPLACE', ContentType: 'text/plain', ACL: 'public-read',
+      });
+    });
   });
 
   it('files rename refuses a disallowed target type', async () => {

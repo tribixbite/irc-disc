@@ -2,6 +2,7 @@ import {
   S3Client,
   PutObjectCommand,
   PutObjectCommandInput,
+  CopyObjectCommandInput,
   ListObjectsV2Command,
   HeadObjectCommand,
   CopyObjectCommand,
@@ -25,9 +26,23 @@ const SUPPORTED_UPLOAD_EXTENSIONS: ReadonlySet<string> = new Set([
   '.pdf', '.txt', '.json', '.zip', '.mp4', '.mp3', '.wav'
 ]);
 
+/**
+ * HTML, accepted only when a guild opts in (`/s3 config allow_html`) and served as
+ * `text/html`. Its scripts run in the bucket's (or CDN's) origin, so this is only safe
+ * when that origin hosts nothing else: no other site, no cookies, no logins.
+ */
+const HTML_UPLOAD_EXTENSIONS: ReadonlySet<string> = new Set(['.html', '.htm']);
+
+/** Options for {@link isSupportedUploadType}. */
+export interface UploadTypeOptions {
+  /** Also accept `.html`/`.htm` (see {@link HTML_UPLOAD_EXTENSIONS}). */
+  allowHtml?: boolean;
+}
+
 /** True if `filename`'s extension may be uploaded (see {@link SUPPORTED_UPLOAD_EXTENSIONS}). */
-export function isSupportedUploadType(filename: string): boolean {
-  return SUPPORTED_UPLOAD_EXTENSIONS.has(path.extname(filename).toLowerCase());
+export function isSupportedUploadType(filename: string, options: UploadTypeOptions = {}): boolean {
+  const ext = path.extname(filename).toLowerCase();
+  return SUPPORTED_UPLOAD_EXTENSIONS.has(ext) || (options.allowHtml === true && HTML_UPLOAD_EXTENSIONS.has(ext));
 }
 
 /**
@@ -68,6 +83,8 @@ export interface S3Config {
    * commands do, and create an uploader per call).
    */
   rateLimiter?: S3RateLimiter | null;
+  /** Accept `.html`/`.htm` uploads and renames (per-guild opt-in; see HTML_UPLOAD_EXTENSIONS). */
+  allowHtml?: boolean;
 }
 
 export interface UploadResult {
@@ -175,6 +192,22 @@ export class S3Uploader {
     await this.client.send(new PutObjectCommand(params));
   }
 
+  /** CopyObject counterpart of {@link putPublicObject} (a copy does not keep the source's ACL). */
+  private async copyPublicObject(params: Omit<CopyObjectCommandInput, 'ACL'>): Promise<void> {
+    if (this.aclSupported) {
+      try {
+        await this.client.send(new CopyObjectCommand({ ...params, ACL: 'public-read' }));
+        return;
+      } catch (error) {
+        const name = (error as { name?: string }).name;
+        if (name !== 'AccessControlListNotSupported') throw error;
+        this.aclSupported = false;
+        logger.info('Bucket does not support ACLs; copying without public-read ACL (use a bucket policy for public access)');
+      }
+    }
+    await this.client.send(new CopyObjectCommand(params));
+  }
+
   /**
    * Upload a file buffer to S3 with a custom filename.
    *
@@ -203,7 +236,7 @@ export class S3Uploader {
 
       // The stored name decides the Content-Type the bucket serves, so check it, not
       // just the original attachment name.
-      if (!isSupportedUploadType(filename)) {
+      if (!this.isSupportedFileType(filename)) {
         throw new Error(`File type not allowed: ${path.extname(filename) || '(no extension)'}`);
       }
 
@@ -322,7 +355,10 @@ export class S3Uploader {
       '.zip': 'application/zip',
       '.mp4': 'video/mp4',
       '.mp3': 'audio/mpeg',
-      '.wav': 'audio/wav'
+      '.wav': 'audio/wav',
+      // Uploadable only with allowHtml
+      '.html': 'text/html; charset=utf-8',
+      '.htm': 'text/html; charset=utf-8'
     };
 
     return mimeTypes[ext] || 'application/octet-stream';
@@ -378,10 +414,15 @@ export class S3Uploader {
   }
 
   /**
-   * Check if a file type is supported for upload
+   * Check if a file type is supported for upload (HTML only with `allowHtml`)
    */
+  /** True when `.html`/`.htm` may be uploaded (per-guild opt-in). */
+  get allowsHtml(): boolean {
+    return this.config.allowHtml === true;
+  }
+
   isSupportedFileType(filename: string): boolean {
-    return isSupportedUploadType(filename);
+    return isSupportedUploadType(filename, { allowHtml: this.config.allowHtml });
   }
 
   /**
@@ -476,14 +517,21 @@ export class S3Uploader {
       const fullOldKey = this.toFullKey(oldKey);
       const fullNewKey = this.toFullKey(newKey);
 
+      // The new name decides what the bucket serves: same allow-list as uploads
+      if (!this.isSupportedFileType(newKey)) {
+        throw new Error(`File type not allowed: ${path.extname(newKey) || '(no extension)'}`);
+      }
+
       // Copy object to new key. CopySource must be URL-encoded (spaces, unicode, '+').
-      const copyCommand = new CopyObjectCommand({
+      // REPLACE sets the Content-Type from the new name; COPY would keep the old one, so an
+      // .html renamed to .txt would still be served as a page.
+      await this.copyPublicObject({
         Bucket: this.config.bucket,
         CopySource: `${this.config.bucket}/${encodeKeyForUrl(fullOldKey)}`,
-        Key: fullNewKey
+        Key: fullNewKey,
+        MetadataDirective: 'REPLACE',
+        ContentType: this.getContentType(newKey)
       });
-
-      await this.client.send(copyCommand);
 
       // Delete old key
       const deleteCommand = new DeleteObjectCommand({

@@ -7,10 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `/s3 config allow_html enabled:<bool>`: per-guild opt-in for `.html`/`.htm` uploads and
+  renames, stored as `text/html; charset=utf-8` (default off; new `allow_html` column,
+  added to existing databases on startup). Only for a bucket domain that serves nothing
+  else. `/s3 config view` shows the setting; `/s3 config set` keeps it.
+
 ### Security
 - S3: the stored object's Content-Type now always comes from its file extension. Bridged
   attachments used to pass Discord's `contentType` through, which the sender's client
   chooses, so an allowed `.txt` could be stored and served publicly as `text/html`.
+- `/s3 files rename` now checks the new name against the allow-list in the uploader too, and
+  sets the Content-Type from the new name (a copy used to keep the old type, so an `.html`
+  renamed to `.txt` was still served as a page).
+
+### Fixed
+- `/s3 files rename` made objects private on buckets that use ACLs (a copy does not keep
+  `public-read`); it now sets it, with the same no-ACL fallback as uploads.
 
 ## [1.4.0] - 2026-12-10
 

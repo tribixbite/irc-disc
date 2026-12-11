@@ -94,6 +94,30 @@ describe('S3Uploader behaviour', () => {
     expect(types).toEqual(['text/plain', 'image/png']);
   });
 
+  it('renames without an ACL when the bucket has ACLs disabled', async () => {
+    sendImpl.current = async (cmd) => {
+      if (cmd.type === 'copy' && cmd.input.ACL) {
+        throw Object.assign(new Error('The bucket does not allow ACLs'), { name: 'AccessControlListNotSupported' });
+      }
+      return Promise.resolve({});
+    };
+    const uploader = new S3Uploader({ ...config, rateLimiter: null });
+    await uploader.renameObject('a.png', 'b.png');
+    const copies = sent.filter((c) => c.type === 'copy').map((c) => c.input.ACL);
+    expect(copies).toEqual(['public-read', undefined]);
+    expect(sent.at(-1)).toMatchObject({ type: 'delete', input: { Key: 'a.png' } });
+  });
+
+  it('refuses HTML unless allowHtml is set', async () => {
+    const strict = new S3Uploader({ ...config, rateLimiter: null });
+    expect((await strict.uploadFile('u', Buffer.from('<p>'), 'a.html')).success).toBe(false);
+    await expect(strict.renameObject('a.txt', 'a.html')).rejects.toThrow(/not allowed/);
+    expect(sent).toHaveLength(0);
+    const html = new S3Uploader({ ...config, rateLimiter: null, allowHtml: true });
+    expect((await html.uploadFile('u', Buffer.from('<p>'), 'a.html', 'a.htm')).success).toBe(true);
+    expect(sent[0].input).toMatchObject({ Key: 'a.htm', ContentType: 'text/html; charset=utf-8' });
+  });
+
   it('rejects invalid keys before contacting S3', async () => {
     const uploader = new S3Uploader({ ...config, rateLimiter: null });
     expect((await uploader.uploadFile('u', Buffer.from('x'), 'a.png', '../a.png')).success).toBe(false);

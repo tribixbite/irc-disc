@@ -46,6 +46,11 @@ export interface S3Config {
   autoShareToIRC: boolean;
   /** URL shortener prefix (e.g. "https://short.link/"). */
   urlShortenerPrefix?: string;
+  /**
+   * Accept `.html`/`.htm` uploads, served as `text/html` (`/s3 config allow_html`). Only
+   * safe when the bucket's public origin hosts nothing else.
+   */
+  allowHtml: boolean;
   createdAt: number;
   updatedAt: number;
 }

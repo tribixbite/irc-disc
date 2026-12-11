@@ -419,6 +419,14 @@ Comprehensive S3 file storage management with per-guild configuration
   - Key names may not contain `.`/`..` segments, empty segments, backslashes or control
     characters; uploads are limited to an allow-list of image, video, audio, PDF, text and
     archive types (no `.svg`, `.html`, `.xml`, which could run script from the bucket)
+  - The stored Content-Type always follows the file extension, never the type the
+    uploader's Discord client declared; `/s3 files rename` resets it for the new name
+- `allow_html enabled:<true|false>` - Allow `.html`/`.htm` uploads, served as
+  `text/html; charset=utf-8` so links open as web pages (default: off; `set` keeps the
+  current choice). The page's scripts run on the bucket's public domain, so enable it only
+  when that domain (or `publicUrlBase` CDN) serves nothing else: no other site, cookies or
+  logins. Bridged attachments never use it. Turning it off does not change HTML already
+  uploaded: delete those files or rename them to `.txt`
 - `view` - Display current S3 configuration (credentials hidden)
 - `test` - Test S3 connection and verify bucket access
 - `remove` - Delete S3 configuration for this server

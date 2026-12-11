@@ -14,7 +14,7 @@ import {
 import { S3_KEY_ENV } from './s3-key-store';
 import { logger } from './logger';
 import Bot from './bot';
-import { S3Uploader, ListResult, isSupportedUploadType } from './s3-uploader';
+import { S3Uploader, ListResult } from './s3-uploader';
 import type { S3Config } from './persistence';
 import { IRCChannelUser, IRCChannelListItem, IRCUserInfo } from './irc-user-manager';
 import { createDefaultS3RateLimiter } from './s3-rate-limiter';
@@ -1176,7 +1176,8 @@ function createGuildUploader(config: S3Config): S3Uploader {
     endpoint: config.endpoint,
     keyPrefix: config.keyPrefix,
     publicUrlBase: config.publicUrlBase,
-    forcePathStyle: config.forcePathStyle
+    forcePathStyle: config.forcePathStyle,
+    allowHtml: config.allowHtml
   });
 }
 
@@ -1200,9 +1201,10 @@ interface UploadTarget {
  */
 async function resolveUploadTarget(uploader: S3Uploader, folder: string | undefined, filename: string): Promise<UploadTarget> {
   const name = normalizeS3Key(filename, { label: 'file name' });
-  if (!isSupportedUploadType(name)) {
+  // The uploader knows whether this guild opted in to HTML (/s3 config allow_html)
+  if (!uploader.isSupportedFileType(name)) {
     const ext = name.includes('.') ? name.substring(name.lastIndexOf('.')) : '(none)';
-    throw new Error(`File type ${ext} is not allowed. Allowed: images, PDF, text, JSON, ZIP, MP4, MP3, WAV.`);
+    throw new Error(`File type ${ext} is not allowed. Allowed: images, PDF, text, JSON, ZIP, MP4, MP3, WAV${uploader.allowsHtml ? ', HTML' : ''}.`);
   }
   const cleanFolder = folder ? normalizeS3Key(folder, { label: 'folder' }) : undefined;
   const requested = normalizeS3Key(cleanFolder ? `${cleanFolder}/${name}` : name);
@@ -1276,6 +1278,8 @@ async function handleS3ConfigCommands(interaction: CommandInteraction, bot: Bot,
       const rawDefaultFolder = interaction.options.getString('default_folder') || undefined;
       const autoShareToIRC = interaction.options.getBoolean('auto_share_to_irc') ?? false;
       const urlShortenerPrefix = interaction.options.getString('url_shortener_prefix') || undefined;
+      // Changed only by /s3 config allow_html, so re-running set keeps the guild's choice
+      const allowHtml = (await bot.persistence?.getS3Config(guildId))?.allowHtml ?? false;
 
       if (maxFileSizeMb < 1 || maxFileSizeMb > 500) {
         await interaction.editReply({ content: '❌ Max file size must be 1-500 MB.' });
@@ -1303,7 +1307,7 @@ async function handleS3ConfigCommands(interaction: CommandInteraction, bot: Bot,
       await bot.s3KeyStore.getOrCreate();
 
       try {
-        const s3Config: S3Config = { guildId, bucket, region, endpoint, accessKeyId, secretAccessKey, keyPrefix, publicUrlBase: undefined, forcePathStyle: !!endpoint, maxFileSizeMb, allowedRoles: undefined, defaultFolder, autoShareToIRC, urlShortenerPrefix, createdAt: Date.now(), updatedAt: Date.now() };
+        const s3Config: S3Config = { guildId, bucket, region, endpoint, accessKeyId, secretAccessKey, keyPrefix, publicUrlBase: undefined, forcePathStyle: !!endpoint, maxFileSizeMb, allowedRoles: undefined, defaultFolder, autoShareToIRC, urlShortenerPrefix, allowHtml, createdAt: Date.now(), updatedAt: Date.now() };
         if (!bot.persistence) throw new Error('Database not available');
         await bot.persistence.saveS3Config(s3Config);
 
@@ -1345,8 +1349,25 @@ async function handleS3ConfigCommands(interaction: CommandInteraction, bot: Bot,
         .addField('Bucket', config.bucket, true).addField('Region', config.region, true).addField('Max Size', `${config.maxFileSizeMb} MB`, true).setTimestamp();
       if (config.endpoint) embed.addField('Endpoint', config.endpoint, false);
       if (config.keyPrefix) embed.addField('Prefix', config.keyPrefix, true);
+      embed.addField('HTML uploads', config.allowHtml ? 'Allowed (served as text/html)' : 'Blocked', true);
       embed.addField('Access Key', `${config.accessKeyId.substring(0, 8)}...`, true).addField('Secret', '••••••••', true);
       await interaction.editReply({ embeds: [embed] });
+      break;
+    }
+
+    case 'allow_html': {
+      if (!bot.persistence) { await interaction.editReply({ content: '❌ Database not available.' }); return; }
+      const config = await bot.persistence.getS3Config(guildId);
+      if (!config) { await interaction.editReply({ content: '❌ Use `/s3 config set` first.' }); return; }
+
+      const enabled = interaction.options.getBoolean('enabled', true);
+      await bot.persistence.saveS3Config({ ...config, allowHtml: enabled, updatedAt: Date.now() });
+      await interaction.editReply({
+        content: enabled
+          ? '✅ **HTML uploads allowed**\n\n`.html`/`.htm` files are stored as `text/html`, so their scripts run on the bucket\'s public domain. '
+            + 'Only use this when that domain serves nothing else (no other site, no cookies or logins). Already uploaded HTML files stay as they are: upload them again.'
+          : '✅ **HTML uploads blocked**\n\nHTML files already in the bucket are still served as pages: delete them, or rename them to `.txt` to serve them as text.'
+      });
       break;
     }
 
@@ -1495,7 +1516,7 @@ async function handleS3FilesCommands(interaction: CommandInteraction, bot: Bot, 
         const oldKey = normalizeS3Key(interaction.options.getString('old_key', true), { label: 'old key' });
         const newKey = normalizeS3Key(interaction.options.getString('new_key', true), { label: 'new key' });
         // The new name decides the served Content-Type: same allow-list as uploads
-        if (!isSupportedUploadType(newKey)) {
+        if (!uploader.isSupportedFileType(newKey)) {
           await interaction.editReply({ content: '❌ Rename failed: the new key has a file type that is not allowed.' });
           return;
         }
@@ -1769,6 +1790,9 @@ export const s3Command: SlashCommand = {
           { type: 'STRING', name: 'default_folder', description: 'Default subfolder for uploads', required: false },
           { type: 'BOOLEAN', name: 'auto_share_to_irc', description: 'Auto-share uploads to IRC (default: false)', required: false },
           { type: 'STRING', name: 'url_shortener_prefix', description: 'URL shortener prefix (e.g., https://short.link/)', required: false }
+        ]},
+        { type: 'SUB_COMMAND', name: 'allow_html', description: 'Allow .html/.htm uploads served as web pages (only for a bucket domain used for nothing else)', options: [
+          { type: 'BOOLEAN', name: 'enabled', description: 'true: serve HTML as text/html; false: refuse HTML uploads (default)', required: true }
         ]},
         { type: 'SUB_COMMAND', name: 'view', description: 'View configuration' },
         { type: 'SUB_COMMAND', name: 'test', description: 'Test connection' },

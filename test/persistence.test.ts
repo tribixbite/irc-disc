@@ -92,7 +92,7 @@ describe('persistence backends', () => {
     expect(fresh.metricAfterDelete).toBeNull();
     expect(fresh.legacyKey).toBe('legacy');
     expect(fresh.legacyKeyAfterDelete).toBeNull();
-    expect(fresh.s3Config).toMatchObject({ guildId: 'g1', secretAccessKey: 's3cr3t', maxFileSizeMb: 50, allowedRoles: ['role'], autoShareToIRC: true });
+    expect(fresh.s3Config).toMatchObject({ guildId: 'g1', secretAccessKey: 's3cr3t', maxFileSizeMb: 50, allowedRoles: ['role'], autoShareToIRC: true, allowHtml: true });
     expect(fresh.s3Timestamps).toBe(true);
     expect(fresh.s3AfterDelete).toBeNull();
     expect(fresh.afterCleanup).toBe(1); // alice2 (bob was deleted)
@@ -111,6 +111,7 @@ describe('persistence backends', () => {
     expect(legacy.channelUsers).toEqual(['x', 'y']);
     expect(legacy.migratedMetric).toBe('42');
     expect(legacy.s3Secret).toBe('legacy-secret-value');
+    expect(legacy.s3AllowHtml).toBe(false);
     // created_at added and backfilled from last_activity (ms -> s)
     expect(legacy.pmCreatedAt).toEqual([{ irc_nick: 'olduser', created_at: 1700000000 }]);
     // Existing message_mappings data is left alone; the legacy metrics table is folded and dropped

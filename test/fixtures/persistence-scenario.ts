@@ -106,7 +106,7 @@ async function exerciseFresh(p: IPersistence): Promise<Record<string, unknown>> 
   await p.saveS3Config({
     guildId: 'g1', bucket: 'b', region: 'r', accessKeyId: 'AKIA', secretAccessKey: 's3cr3t',
     forcePathStyle: true, maxFileSizeMb: 50, allowedRoles: ['role'], defaultFolder: 'f',
-    autoShareToIRC: true, urlShortenerPrefix: 'https://s/', createdAt: 0, updatedAt: 0,
+    autoShareToIRC: true, urlShortenerPrefix: 'https://s/', allowHtml: true, createdAt: 0, updatedAt: 0,
   });
   const s3 = await p.getS3Config('g1');
   if (s3) {
@@ -130,6 +130,8 @@ async function exerciseLegacy(p: IPersistence, openRaw: RawOpener, dbPath: strin
   out.channelUsers = [...(await p.getChannelUsers('#LEGACY'))].sort();
   out.migratedMetric = await p.getMetric('total_messages');
   out.s3Secret = (await p.getS3Config('g-legacy'))?.secretAccessKey;
+  // allow_html is added by migration with default 0
+  out.s3AllowHtml = (await p.getS3Config('g-legacy'))?.allowHtml;
   await p.close();
 
   const raw = await openRaw(dbPath);
