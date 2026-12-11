@@ -55,3 +55,6 @@ lib/**/*.js
 
 # S3 credential encryption key files (see lib/s3-key-store.ts)
 *.db.key
+
+# Agent worktrees
+.claude/worktrees/
