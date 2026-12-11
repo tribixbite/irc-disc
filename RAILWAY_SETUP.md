@@ -68,6 +68,58 @@ deploys after the `Node.js CI` workflow passes.
 Manual deploy of the local checkout instead: `railway up --service irc-disc`
 (`.gitignore`d files such as `config.json` and `*.db` are not uploaded).
 
+## Moving an existing bridge to Railway
+
+Everything the bridge keeps is in three files on the old machine:
+
+| File | Where it is | What it holds |
+|---|---|---|
+| config | the file passed to `--config` (default `./config.json`) | channels, nick, tokens |
+| database | `dbPath` in the config, else `IRC_DISC_DB_PATH`, else `./discord-irc.db` in the directory the bot was started from | PM threads, channel users, message history, per-guild S3 settings, metrics |
+| S3 key | `<database>.key`, only if it exists (older versions kept the key inside the database, which the copy covers) | decrypts the per-guild S3 credentials |
+
+Upload the data to the volume **before** the service's first deploy, so the bot never
+starts against an empty database and the old and new bots never run at the same time.
+
+1. Create the project and an **empty** service (no source yet, so nothing deploys), then
+   its volume:
+   ```bash
+   railway init --name irc-disc
+   railway add --service irc-disc
+   railway link --service irc-disc
+   railway volume add --mount-path /data
+   ```
+2. On the old machine, stop the bot and keep it stopped (disable its systemd unit, pm2
+   entry, cron `@reboot` line, etc.). Then make one consistent copy of the database. The
+   database runs in WAL mode, so do not copy the `.db` file alone while a `-wal` file is next
+   to it:
+   ```bash
+   sqlite3 discord-irc.db ".backup discord-irc.migrate.db"
+   # without the sqlite3 CLI: copy discord-irc.db together with discord-irc.db-wal (if present)
+   ```
+3. Bring `discord-irc.migrate.db`, `discord-irc.db.key` (if present) and `config.json` to
+   the machine with the Railway CLI. Volume paths are relative to the mount, so `/x` is
+   `/data/x` in the container:
+   ```bash
+   railway volume files upload ./discord-irc.migrate.db /discord-irc.db
+   railway volume files upload ./discord-irc.db.key /discord-irc.db.key    # if present
+   # copied with the -wal file instead of .backup: upload it as /discord-irc.db-wal too
+   railway volume files list / --json
+   ```
+4. Config: remove `dbPath` from it (or point it under `/data`), then either set it as
+   `IRC_DISC_CONFIG` (step 3 of the setup above) or upload it as `/config.json`, which the
+   entrypoint reads when `IRC_DISC_CONFIG` is unset.
+5. Connect the source: dashboard → service → **Settings → Source → Connect repo**, or
+   deploy the local checkout once with `railway up --service irc-disc`.
+6. Watch `railway logs --service irc-disc`. The database upgrades its schema in place on
+   first open: missing columns are added, and a database from an older version has its
+   `metrics` table merged into `bot_metrics` (existing keys win) and its S3 key moved to
+   `/data/discord-irc.db.key`. The entrypoint gives the uploaded
+   files to the `node` user on every start.
+
+Keep the old copy of the database until the Railway bot has run for a while. To go back,
+stop the Railway service (`railway down`) and start the old bot again.
+
 ## Checking on it
 
 ```bash

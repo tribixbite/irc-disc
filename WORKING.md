@@ -5,8 +5,9 @@ history of this file (`git log -p WORKING.md`).
 
 ## Status (2026-12-10)
 
-- npm: `irc-disc@1.3.9` published; `main` (1.4.0) and tag `v1.3.9` pushed to origin.
-  `v1.4.0` not tagged yet (waits for the npm trusted publisher). CI enabled and green.
+- npm: `irc-disc@1.4.0` published from tag `v1.4.0` by the OIDC trusted-publishing
+  workflow (run 48728346418, provenance signed). The `NPM_TOKEN` repo secret is now unused
+  and can be deleted. CI enabled and green.
 - Audit 2026-12-10 (three independent reviews: core bridge; commands/persistence/S3;
   build/tests/release) — fixes landed as `4ac11cb..HEAD`, see CHANGELOG [1.4.0].
 - Checks: typecheck clean, lint clean, 469 tests passing (28 files), `npm audit --omit=dev`
@@ -27,6 +28,9 @@ history of this file (`git log -p WORKING.md`).
   required), `IRC_DISC_CONFIG`, entrypoint, RAILWAY_SETUP.md. Pending: creating the
   Railway project/volume/variables and the first deploy (live bot; configured nick is the
   owner's personal nick, so GHOST would disconnect their IRC client).
+  The live bridge runs on another machine (not this host); migration procedure (upload
+  db/key with `railway volume files upload` before the first deploy) is in
+  RAILWAY_SETUP.md "Moving an existing bridge". The local `discord-irc.db` here is not it.
 - Discord token: no rotation needed; verified absent from git history and the tree.
 
 ## Open
