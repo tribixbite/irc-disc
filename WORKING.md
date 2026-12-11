@@ -44,8 +44,18 @@ history of this file (`git log -p WORKING.md`).
         dockerfilePath, overlapSeconds 0, drainingSeconds 15, watchPatterns via GraphQL
         `serviceInstanceUpdate`; restart ON_FAILURE/10 and 1 replica are the defaults.
         P3: decide whether to replace railway.json with Railway's new `.railway/railway.ts`.
-  - [ ] Owner confirms the Windows RUN.bat loop is closed, then
-        `railway variable delete IRC_DISC_MAINTENANCE` starts the bridge; watch logs.
+  - [x] Owner closed RUN.bat; maintenance removed and redeployed (2026-12-11 10:41 UTC).
+        Discord connected; **Libera K-lined the bot**: Railway egress IP 162.220.234.146 is
+        on DroneBL (127.0.0.17, "automatically determined botnet IPs"). SASL succeeded first,
+        so SASL does not exempt it. Put back in maintenance to stop the reconnect loop.
+        Bridge is currently down everywhere. Owner to choose: Railway static outbound IP
+        (Pro; check the IP against DroneBL first), another region, another host, or back to
+        Windows.
+  - [x] That run logged SASL `AUTHENTICATE` and NickServ `IDENTIFY` lines: the config had
+        `ircOptions.debug: true` (irc-upd logs every SEND line). Set to false in
+        `IRC_DISC_CONFIG`. Owner should change the NickServ password.
+  - [ ] P2 code: warn at startup (or refuse without LOG_LEVEL=debug) when `ircOptions.debug`
+        is on, since irc-upd then logs credentials.
   - [ ] Connect GitHub source + Wait for CI in the dashboard (deploys so far are `railway up`).
   - Lesson: `railway up` uploads local file modes; Termux umask 077 made the entrypoint 0700,
     so `su-exec node` failed with Permission denied. Dockerfile now chmods it.
