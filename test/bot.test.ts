@@ -535,6 +535,28 @@ describe('Bot', async () => {
     expect(bot.parseText(message)).toEqual(':in_love:');
   });
 
+  it('should convert user colon-initial mentions from IRC', async () => {
+    const testUser = addUser({ username: 'testuser', id: '123' });
+
+    const username = 'ircuser';
+    const text = 'testuser: hello!';
+    const expected = `**<${username}>** <@${testUser.id}> hello!`;
+
+    await bot.sendToDiscord(username, '#irc', text);
+    expect(sendStub).toHaveBeenCalledWith(expected);
+  });
+
+  it('should convert user comma-initial mentions from IRC', async () => {
+    const testUser = addUser({ username: 'testuser', id: '123' });
+
+    const username = 'ircuser';
+    const text = 'testuser, hello!';
+    const expected = `**<${username}>** <@${testUser.id}> hello!`;
+
+    await bot.sendToDiscord(username, '#irc', text);
+    expect(sendStub).toHaveBeenCalledWith(expected);
+  });
+
   it('should not convert user initial mentions from IRC mid-message', async () => {
     addUser({ username: 'testuser', id: '123' });
 

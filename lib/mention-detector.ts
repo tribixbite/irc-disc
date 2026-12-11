@@ -7,7 +7,11 @@ export interface MentionConfig {
   requireWordBoundary: boolean;
   allowPartialMatches: boolean;
   excludePrefixes: string[];  // e.g., ["@", ":", "/"]
-  excludeSuffixes: string[];  // e.g., [":", ",", ".", "!"]
+  /**
+   * e.g. [":", ",", ".", "!"]. Not applied to IRC addressing (`name: hi` / `name, hi` at
+   * the start of a message), which always mentions.
+   */
+  excludeSuffixes: string[];
   maxLength: number;          // Don't detect mentions longer than this
 }
 
@@ -18,8 +22,31 @@ export interface MentionResult {
   mentionedUsernames: string[];
 }
 
+/**
+ * Per-name matchers, compiled once per (name, config) instead of once per member per
+ * message. Invalidated whenever the config changes.
+ */
+interface CompiledName {
+  /**
+   * The name as it must appear in the normalised message for any match to be possible
+   * (see `normalise`). Used as a cheap substring prefilter before running the regexes.
+   */
+  needle: string;
+  /** Global matcher for the configured matching mode (word boundary / partial / spaced). */
+  scan: RegExp;
+  /**
+   * IRC addressing at the start of a message: `name: text` or `name, text`.
+   * Group 1 keeps any leading whitespace.
+   */
+  address: RegExp;
+}
+
+/** Upper bound on cached compiled names; the cache is reset when it is exceeded. */
+const MAX_COMPILED_NAMES = 10_000;
+
 export class MentionDetector {
   private config: MentionConfig;
+  private compiled = new Map<string, CompiledName>();
 
   constructor(config: Partial<MentionConfig> = {}) {
     this.config = {
@@ -61,8 +88,14 @@ export class MentionDetector {
     const mentionedUsers: GuildMember[] = [];
     const mentionedUsernames: string[] = [];
 
-    // Sort members by username length (longest first) to prefer exact matches
-    const sortedMembers = members.sort((a, b) => 
+    // Normalised copy of processedText for the substring prefilter; refreshed on every
+    // replacement. Almost every member's name is absent from a given message, and an
+    // `includes` check is far cheaper than a regex scan.
+    let haystack = this.normalise(processedText);
+
+    // Sort members by username length (longest first) to prefer exact matches.
+    // Copy first: the caller's array (possibly the guild cache snapshot) is not ours to reorder.
+    const sortedMembers = [...members].sort((a, b) =>
       b.user.username.length - a.user.username.length
     );
 
@@ -77,9 +110,10 @@ export class MentionDetector {
       }
 
       // Try to find mentions for both username and display name
-      const usernameMention = this.findAndReplaceMention(processedText, username, member);
+      const usernameMention = this.findAndReplaceMention(processedText, haystack, username, member);
       if (usernameMention.found) {
         processedText = usernameMention.text;
+        haystack = this.normalise(processedText);
         if (!mentionedUsers.includes(member)) {
           mentionedUsers.push(member);
           mentionedUsernames.push(username);
@@ -88,9 +122,10 @@ export class MentionDetector {
 
       // Only check display name if it's different from username
       if (displayName !== username) {
-        const displayNameMention = this.findAndReplaceMention(processedText, displayName, member);
+        const displayNameMention = this.findAndReplaceMention(processedText, haystack, displayName, member);
         if (displayNameMention.found) {
           processedText = displayNameMention.text;
+          haystack = this.normalise(processedText);
           if (!mentionedUsers.includes(member)) {
             mentionedUsers.push(member);
             mentionedUsernames.push(displayName);
@@ -115,44 +150,46 @@ export class MentionDetector {
   }
 
   /**
-   * Find and replace a specific username mention in text
+   * Find and replace the first mention of `username` in `text`.
+   *
+   * IRC addressing (`name: hi` / `name, hi` at the start of the message) is checked first
+   * and always mentions: it is the IRC way of talking to someone. The delimiter is
+   * dropped (`<@id> hi`), as in upstream discord-irc. Elsewhere in the message the
+   * configured matching mode and the excluded prefix/suffix lists apply, so
+   * `Hi there name, how goes?` is still left alone with the default suffixes.
+   *
+   * @param haystack `text` passed through `normalise`, used as a prefilter.
    */
   private findAndReplaceMention(
-    text: string, 
-    username: string, 
+    text: string,
+    haystack: string,
+    username: string,
     member: GuildMember
   ): { found: boolean; text: string } {
     if (username.length > this.config.maxLength) {
       return { found: false, text };
     }
 
-    // Create regex pattern based on configuration
-    let pattern: string;
-    
-    if (this.config.requireWordBoundary) {
-      // Word boundary approach - username must be separate word
-      pattern = `\\b${this.escapeRegex(username)}\\b`;
-    } else if (this.config.allowPartialMatches) {
-      // Partial match approach - username can be part of another word
-      pattern = this.escapeRegex(username);
-    } else {
-      // Exact match with optional surrounding punctuation
-      pattern = `(?:^|\\s)${this.escapeRegex(username)}(?=\\s|$|[.,!?;:])`;
+    const compiled = this.compile(username);
+    // Every matcher below needs the name itself in the text; skip the regexes if absent
+    if (!haystack.includes(compiled.needle)) {
+      return { found: false, text };
     }
 
-    const flags = this.config.caseSensitive ? 'g' : 'gi';
-    const regex = new RegExp(pattern, flags);
-    
-    let newText = text;
-    let found = false;
+    const addressed = compiled.address.exec(text);
+    if (addressed) {
+      const leading = addressed[1];
+      return {
+        found: true,
+        text: `${leading}${member.toString()}${text.substring(addressed[0].length)}`,
+      };
+    }
 
     // Check if we find the pattern and it's not excluded by prefix/suffix rules
-    const matches = Array.from(text.matchAll(regex));
-    
-    for (const match of matches) {
+    for (const match of text.matchAll(compiled.scan)) {
       const matchStart = match.index ?? 0;
       const matchEnd = matchStart + match[0].length;
-      
+
       // Check for excluded prefixes/suffixes
       if (this.hasExcludedContext(text, matchStart, matchEnd, username)) {
         continue;
@@ -162,17 +199,63 @@ export class MentionDetector {
       const beforeMatch = text.substring(0, matchStart);
       const afterMatch = text.substring(matchEnd);
       const matchedText = match[0];
-      
+
       // Preserve any leading/trailing whitespace or punctuation
       const leadingSpace = matchedText.match(/^(\s*)/)?.[1] || '';
       const trailingSpace = matchedText.match(/(\s*)$/)?.[1] || '';
-      
-      newText = `${beforeMatch}${leadingSpace}${member.toString()}${trailingSpace}${afterMatch}`;
-      found = true;
-      break; // Only replace first occurrence to avoid double-mentions
+
+      // Only replace the first occurrence to avoid double-mentions
+      return {
+        found: true,
+        text: `${beforeMatch}${leadingSpace}${member.toString()}${trailingSpace}${afterMatch}`,
+      };
     }
 
-    return { found, text: newText };
+    return { found: false, text };
+  }
+
+  /**
+   * Normalise text for the substring prefilter so that it can never reject a name the
+   * regexes would match. Case-insensitive JS regexes (without the `u` flag) compare
+   * characters by their single-character upper-case mapping, and `toUpperCase` maps a
+   * string character by character without context, so a case-insensitive regex match of
+   * `name` implies `upper(text).includes(upper(name))`. `toLowerCase` would not do:
+   * it is context-sensitive for Greek capital sigma.
+   */
+  private normalise(text: string): string {
+    return this.config.caseSensitive ? text : text.toUpperCase();
+  }
+
+  /**
+   * Compile (or fetch from cache) the matchers for one name under the current config.
+   */
+  private compile(name: string): CompiledName {
+    const cached = this.compiled.get(name);
+    if (cached) return cached;
+
+    const escaped = this.escapeRegex(name);
+    let pattern: string;
+    if (this.config.requireWordBoundary) {
+      // Word boundary approach - username must be separate word
+      pattern = `\\b${escaped}\\b`;
+    } else if (this.config.allowPartialMatches) {
+      // Partial match approach - username can be part of another word
+      pattern = escaped;
+    } else {
+      // Exact match with optional surrounding punctuation
+      pattern = `(?:^|\\s)${escaped}(?=\\s|$|[.,!?;:])`;
+    }
+
+    const flags = this.config.caseSensitive ? '' : 'i';
+    const entry: CompiledName = {
+      needle: this.normalise(name),
+      scan: new RegExp(pattern, `g${flags}`),
+      address: new RegExp(`^(\\s*)${escaped}[:,](?=\\s|$)`, flags),
+    };
+
+    if (this.compiled.size >= MAX_COMPILED_NAMES) this.compiled.clear();
+    this.compiled.set(name, entry);
+    return entry;
   }
 
   /**
@@ -231,6 +314,8 @@ export class MentionDetector {
    */
   updateConfig(newConfig: Partial<MentionConfig>): void {
     this.config = { ...this.config, ...newConfig };
+    // Compiled matchers depend on the config
+    this.compiled.clear();
     logger.info('Mention detector configuration updated:', newConfig);
   }
 
@@ -247,6 +332,9 @@ export class MentionDetector {
   wouldMention(text: string, username: string, ircAuthor: string): boolean {
     if (!this.config.enabled) return false;
     if (this.isSameUser(username, ircAuthor)) return false;
+
+    // IRC addressing (`name: hi`) always mentions; see findAndReplaceMention
+    if (this.compile(username).address.test(text)) return true;
 
     const pattern = this.config.requireWordBoundary 
       ? `\\b${this.escapeRegex(username)}\\b`
