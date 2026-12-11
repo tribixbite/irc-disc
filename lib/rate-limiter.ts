@@ -10,7 +10,7 @@ export interface RateLimitConfig {
   maxMessagesPerHour: number;
   
   // Spam detection
-  duplicateMessageThreshold: number; // How many identical messages trigger spam detection
+  duplicateMessageThreshold: number; // How many identical messages (this one included) within duplicateTimeWindow count as spam
   duplicateTimeWindow: number; // Time window in ms to check for duplicates
   
   // Flood protection
@@ -18,8 +18,14 @@ export interface RateLimitConfig {
   burstWindow: number; // Burst window in ms
   
   // Cooldown periods
-  spamCooldownMinutes: number; // How long to ignore user after spam detection
-  rateLimitCooldownSeconds: number; // Cooldown after hitting rate limit
+  spamCooldownMinutes: number; // How long to ignore user after spam detection (or a third rate-limit warning)
+  rateLimitCooldownSeconds: number; // Cooldown after hitting rate limit; messages are rejected until it ends
+}
+
+/** One accepted message, kept for duplicate detection while it is inside the duplicate window. */
+export interface RecentMessage {
+  content: string;
+  timestamp: number;
 }
 
 export interface UserActivity {
@@ -27,13 +33,27 @@ export interface UserActivity {
   username: string;
   messageCount: number;
   lastMessage: number;
-  recentMessages: number[]; // Timestamps of recent messages
-  messageHistory: string[]; // Recent message contents for duplicate detection
+  recentMessages: number[]; // Timestamps of accepted messages in the last hour
+  messageHistory: RecentMessage[]; // Accepted messages inside duplicateTimeWindow, oldest first
   warningCount: number;
+  /** True for a hard block (spam, or the third rate-limit warning); false during a plain cooldown. */
   isBlocked: boolean;
+  /** Messages are rejected until this time (ms epoch) for both a cooldown and a hard block; 0 = none. */
   blockedUntil: number;
   lastWarning: number;
 }
+
+/** Warnings that turn a rate-limit cooldown into a hard block. */
+const WARNINGS_BEFORE_BLOCK = 3;
+
+/**
+ * Hard cap on remembered messages per user. The duplicate window and the rate limits already
+ * bound the history; this only guards against a misconfigured, very long duplicate window.
+ */
+const MAX_MESSAGE_HISTORY = 100;
+
+const HOUR_MS = 60 * 60 * 1000;
+const WEEK_MS = 7 * 24 * HOUR_MS;
 
 export class RateLimiter {
   private config: RateLimitConfig;
@@ -73,8 +93,25 @@ export class RateLimiter {
   }
 
   /**
-   * Check if a user is allowed to send a message
-   * Returns null if allowed, or a reason string if blocked
+   * Check if a user is allowed to send a message, and record it if so.
+   *
+   * Order of checks:
+   * 1. an active cooldown or hard block rejects the message outright (no new warning);
+   * 2. burst / per-minute / per-hour limits give a warning and a cooldown of
+   *    `rateLimitCooldownSeconds`; the third warning becomes a hard block of
+   *    `spamCooldownMinutes`;
+   * 3. the `duplicateMessageThreshold`-th identical message inside `duplicateTimeWindow` is
+   *    spam and hard-blocks the user. Only identical messages inside the window count, so
+   *    distinct messages, or a repeat after the window, are unaffected.
+   *
+   * Rejected messages are not recorded, so they do not count toward later limits.
+   *
+   * The returned strings are matched by substring in Bot ('warning' -> usersWarned,
+   * 'blocked' -> usersBlocked, 'spam' -> spamDetected), so only the message that starts a
+   * penalty uses those words; rejections during a penalty avoid them.
+   * TODO: return a structured result instead of relying on the wording.
+   *
+   * @returns null if the message is allowed, otherwise a reason to show the sender.
    */
   checkMessage(userId: string, username: string, messageContent: string): string | null {
     if (!this.config.enabled) return null;
@@ -100,25 +137,28 @@ export class RateLimiter {
     // Update username if it changed
     user.username = username;
 
-    // Check if user is currently blocked
-    if (user.isBlocked && now < user.blockedUntil) {
-      const remainingTime = Math.ceil((user.blockedUntil - now) / 1000);
-      return `User is temporarily blocked for ${remainingTime} seconds due to spam/rate limiting`;
+    // Lift an expired cooldown or block. A hard block clears the warnings it was built on.
+    if (user.blockedUntil > 0 && now >= user.blockedUntil) {
+      if (user.isBlocked) {
+        user.isBlocked = false;
+        user.warningCount = 0;
+        logger.info(`User ${username} (${userId}) has been unblocked`);
+      }
+      user.blockedUntil = 0;
     }
 
-    // Unblock user if cooldown period has passed
-    if (user.isBlocked && now >= user.blockedUntil) {
-      user.isBlocked = false;
-      user.warningCount = 0;
-      logger.info(`User ${username} (${userId}) has been unblocked`);
+    // Enforce an active cooldown or block
+    if (this.isPenalised(user, now)) {
+      const remainingSeconds = Math.ceil((user.blockedUntil - now) / 1000);
+      return user.isBlocked
+        ? `Messages are paused for ${remainingSeconds} more seconds (rate-limit penalty).`
+        : `Rate-limit cooldown: please wait ${remainingSeconds} more seconds before sending another message.`;
     }
 
-    // Clean old messages from history
-    const minuteAgo = now - 60 * 1000;
-    const hourAgo = now - 60 * 60 * 1000;
-    
-    user.recentMessages = user.recentMessages.filter(timestamp => timestamp > hourAgo);
-    user.messageHistory = user.messageHistory.slice(-10); // Keep last 10 messages
+    // TODO: warnings never decay short of a hard block; consider resetting warningCount
+    // when lastWarning is older than some period so infrequent bursts don't add up.
+
+    this.pruneHistory(user, now);
 
     // Check burst rate (short-term flooding)
     const recentBurstMessages = user.recentMessages.filter(timestamp => timestamp > now - this.config.burstWindow);
@@ -127,33 +167,46 @@ export class RateLimiter {
     }
 
     // Check per-minute rate
+    const minuteAgo = now - 60 * 1000;
     const recentMinuteMessages = user.recentMessages.filter(timestamp => timestamp > minuteAgo);
     if (recentMinuteMessages.length >= this.config.maxMessagesPerMinute) {
       return this.handleRateLimit(user, `per-minute limit exceeded (${recentMinuteMessages.length}/${this.config.maxMessagesPerMinute})`);
     }
 
-    // Check per-hour rate
+    // Check per-hour rate (recentMessages holds only the last hour after pruning)
     if (user.recentMessages.length >= this.config.maxMessagesPerHour) {
       return this.handleRateLimit(user, `per-hour limit exceeded (${user.recentMessages.length}/${this.config.maxMessagesPerHour})`);
     }
 
-    // Check for duplicate messages (spam detection)
-    const recentDuplicates = user.messageHistory.filter(msg => 
-      msg === messageContent && 
-      user.recentMessages.some(timestamp => timestamp > now - this.config.duplicateTimeWindow)
-    );
-
-    if (recentDuplicates.length >= this.config.duplicateMessageThreshold - 1) { // -1 because this message would be the nth duplicate
-      return this.handleSpam(user, `duplicate message spam detected (${recentDuplicates.length + 1} identical messages)`);
+    // Duplicate detection: identical messages still inside the duplicate window (pruned above)
+    const previousDuplicates = user.messageHistory.filter(entry => entry.content === messageContent).length;
+    if (previousDuplicates + 1 >= this.config.duplicateMessageThreshold) {
+      return this.handleSpam(user, `duplicate message spam detected (${previousDuplicates + 1} identical messages within ${this.config.duplicateTimeWindow / 1000}s)`);
     }
 
     // Message is allowed - record it
     user.recentMessages.push(now);
-    user.messageHistory.push(messageContent);
+    user.messageHistory.push({ content: messageContent, timestamp: now });
+    if (user.messageHistory.length > MAX_MESSAGE_HISTORY) {
+      user.messageHistory = user.messageHistory.slice(-MAX_MESSAGE_HISTORY);
+    }
     user.lastMessage = now;
     user.messageCount++;
 
     return null; // Message allowed
+  }
+
+  /** Drop message timestamps older than an hour and history entries outside the duplicate window. */
+  private pruneHistory(user: UserActivity, now: number): void {
+    const hourAgo = now - HOUR_MS;
+    const duplicateCutoff = now - this.config.duplicateTimeWindow;
+    user.recentMessages = user.recentMessages.filter(timestamp => timestamp > hourAgo);
+    user.messageHistory = user.messageHistory.filter(entry => entry.timestamp > duplicateCutoff);
+  }
+
+  /** True while the user's messages are rejected (cooldown or hard block). */
+  private isPenalised(user: UserActivity, now: number): boolean {
+    return now < user.blockedUntil;
   }
 
   /**
@@ -162,22 +215,21 @@ export class RateLimiter {
   private handleRateLimit(user: UserActivity, reason: string): string {
     user.warningCount++;
     const now = Date.now();
+    user.lastWarning = now;
 
     logger.warn(`Rate limit violation for ${user.username} (${user.userId}): ${reason} (warning ${user.warningCount})`);
 
     // Progressive penalties
-    if (user.warningCount >= 3) {
-      // Block user after 3 warnings
+    if (user.warningCount >= WARNINGS_BEFORE_BLOCK) {
       user.isBlocked = true;
       user.blockedUntil = now + (this.config.spamCooldownMinutes * 60 * 1000);
       logger.warn(`User ${user.username} (${user.userId}) blocked for ${this.config.spamCooldownMinutes} minutes due to repeated rate limit violations`);
       return `User blocked for ${this.config.spamCooldownMinutes} minutes due to repeated rate limit violations`;
-    } else {
-      // Temporary cooldown
-      user.blockedUntil = now + (this.config.rateLimitCooldownSeconds * 1000);
-      user.lastWarning = now;
-      return `Rate limit exceeded: ${reason}. Please wait ${this.config.rateLimitCooldownSeconds} seconds before sending another message.`;
     }
+
+    // Temporary cooldown: enforced at the top of checkMessage until blockedUntil
+    user.blockedUntil = now + (this.config.rateLimitCooldownSeconds * 1000);
+    return `Rate limit exceeded (warning ${user.warningCount}/${WARNINGS_BEFORE_BLOCK}): ${reason}. Please wait ${this.config.rateLimitCooldownSeconds} seconds before sending another message.`;
   }
 
   /**
@@ -185,13 +237,14 @@ export class RateLimiter {
    */
   private handleSpam(user: UserActivity, reason: string): string {
     const now = Date.now();
-    
+
     logger.warn(`Spam detected for ${user.username} (${user.userId}): ${reason}`);
 
     // Immediate block for spam
     user.isBlocked = true;
     user.blockedUntil = now + (this.config.spamCooldownMinutes * 60 * 1000);
     user.warningCount += 2; // Spam is more serious than rate limiting
+    user.lastWarning = now;
 
     return `Spam detected: ${reason}. User blocked for ${this.config.spamCooldownMinutes} minutes.`;
   }
@@ -201,14 +254,14 @@ export class RateLimiter {
    */
   getStats(): {
     totalUsers: number;
-    blockedUsers: number;
+    blockedUsers: number; // Users whose messages are currently rejected (cooldown or block)
     totalMessages: number;
     recentWarnings: number;
     activeUsers: number; // Users active in last hour
   } {
     const now = Date.now();
-    const hourAgo = now - 60 * 60 * 1000;
-    const dayAgo = now - 24 * 60 * 60 * 1000;
+    const hourAgo = now - HOUR_MS;
+    const dayAgo = now - 24 * HOUR_MS;
 
     let blockedUsers = 0;
     let totalMessages = 0;
@@ -216,7 +269,7 @@ export class RateLimiter {
     let activeUsers = 0;
 
     for (const user of this.userActivity.values()) {
-      if (user.isBlocked && now < user.blockedUntil) {
+      if (this.isPenalised(user, now)) {
         blockedUsers++;
       }
       totalMessages += user.messageCount;
@@ -245,11 +298,12 @@ export class RateLimiter {
   }
 
   /**
-   * Manually unblock a user (admin function)
+   * Manually lift a user's block or cooldown (admin function)
+   * @returns false if the user is unknown or not currently blocked/cooling down
    */
   unblockUser(userId: string): boolean {
     const user = this.userActivity.get(userId);
-    if (user && user.isBlocked) {
+    if (user && (user.isBlocked || this.isPenalised(user, Date.now()))) {
       user.isBlocked = false;
       user.blockedUntil = 0;
       user.warningCount = Math.max(0, user.warningCount - 1); // Reduce warning count
@@ -274,32 +328,38 @@ export class RateLimiter {
   }
 
   /**
-   * Get list of currently blocked users
+   * Get list of users whose messages are currently rejected (hard block or cooldown)
    */
   getBlockedUsers(): UserActivity[] {
     const now = Date.now();
     return Array.from(this.userActivity.values())
-      .filter(user => user.isBlocked && now < user.blockedUntil);
+      .filter(user => this.isPenalised(user, now));
   }
 
   /**
-   * Clean up old user activity to prevent memory leaks
-   * Note: LRU cache already handles automatic eviction via TTL,
-   * but this provides additional cleanup for inactive/unblocked users
+   * Clean up old user activity to prevent memory leaks.
+   * The LRU cache bounds the number of users and expires idle ones via TTL; this pass also
+   * drops users idle for a week with no active penalty, and trims the remaining users'
+   * timestamp and message history so idle users don't keep message contents in memory.
    */
   private cleanupOldActivity(): void {
     const now = Date.now();
-    const oneWeekAgo = now - 7 * 24 * 60 * 60 * 1000;
+    const oneWeekAgo = now - WEEK_MS;
     let cleanedCount = 0;
 
-    // LRU cache iteration uses forEach instead of entries()
+    // Collect first, then delete, rather than mutating the cache while iterating it
+    const stale: string[] = [];
     this.userActivity.forEach((user, userId) => {
-      // Remove users who haven't been active for a week and aren't blocked
-      if (user.lastMessage < oneWeekAgo && (!user.isBlocked || now >= user.blockedUntil)) {
-        this.userActivity.delete(userId);
-        cleanedCount++;
+      if (user.lastMessage < oneWeekAgo && !this.isPenalised(user, now)) {
+        stale.push(userId);
+      } else {
+        this.pruneHistory(user, now);
       }
     });
+    for (const userId of stale) {
+      this.userActivity.delete(userId);
+      cleanedCount++;
+    }
 
     if (cleanedCount > 0) {
       logger.debug(`Cleaned up ${cleanedCount} inactive user records`);
