@@ -1,5 +1,5 @@
 import { logger } from './logger';
-import { PersistenceService } from './persistence';
+import type { IPersistence } from './persistence-types';
 
 /**
  * Default cap on per-user metric entries (distinct users counted per platform, and users with
@@ -148,7 +148,7 @@ export interface MetricsSummary {
 
 export class MetricsCollector {
   private metrics: MetricsData;
-  private persistence: PersistenceService | null;
+  private persistence: IPersistence | null;
   private saveInterval: NodeJS.Timeout;
   private hourlyResetInterval: NodeJS.Timeout;
   
@@ -164,7 +164,7 @@ export class MetricsCollector {
    * @param persistence Where counters are saved/restored; null keeps metrics in memory only.
    * @param options Optional bounds; see {@link MetricsOptions}.
    */
-  constructor(persistence: PersistenceService | null = null, options: MetricsOptions = {}) {
+  constructor(persistence: IPersistence | null = null, options: MetricsOptions = {}) {
     this.persistence = persistence;
     const cap = options.maxTrackedUsers ?? DEFAULT_MAX_TRACKED_USERS;
     if (!Number.isInteger(cap) || cap < 1) {
