@@ -1,6 +1,89 @@
 import { logger } from './logger';
 import { PersistenceService } from './persistence';
 
+/**
+ * Default cap on per-user metric entries (distinct users counted per platform, and users with
+ * a per-user message count). IRC nicks are chosen by whoever connects, so without a cap a
+ * single client cycling nicks grows these structures for as long as the process runs.
+ */
+export const DEFAULT_MAX_TRACKED_USERS = 10_000;
+
+/**
+ * A `Set<string>` that stops accepting new members once it holds `capacity` of them.
+ *
+ * Used for "unique users seen" counts: up to the cap the count is exact; past it `size`
+ * stays at the cap and `saturated` is set, so the count reads as "at least `size`".
+ * Members already present still answer `has()` and re-adding them is a no-op, so normal
+ * traffic from known users is unaffected once the cap is reached.
+ */
+export class CappedSet extends Set<string> {
+  /** True once an add() was refused because the set was full. */
+  saturated = false;
+
+  /**
+   * @param capacity Maximum number of members kept (must be >= 1).
+   */
+  constructor(readonly capacity: number) {
+    // No iterable is passed to super(): Set's constructor would call this.add() before
+    // the subclass fields above are initialised.
+    super();
+  }
+
+  /** Add a member unless the set is full; a refused add marks the set as saturated. */
+  override add(value: string): this {
+    if (this.size >= this.capacity && !this.has(value)) {
+      this.saturated = true;
+      return this;
+    }
+    return super.add(value);
+  }
+
+  /** Remove every member and clear the saturation flag. */
+  override clear(): void {
+    super.clear();
+    this.saturated = false;
+  }
+}
+
+/**
+ * Increment `key` in a bounded count map. The map is kept in least- to most-recently
+ * incremented order (an incremented key is moved to the end); when it grows past
+ * `capacity`, the lowest counts are dropped first, oldest first among equal counts, down
+ * to 90% of `capacity`. Pruning in a batch keeps the amortised cost low, and dropping low
+ * counts first means a flood of one-message nicks evicts other one-message nicks rather
+ * than the genuinely active users that `topUsers` reports.
+ *
+ * @returns The number of entries evicted (0 when no pruning was needed).
+ */
+export function incrementBoundedCount(map: Map<string, number>, key: string, capacity: number): number {
+  const current = map.get(key) ?? 0;
+  // delete + set moves the key to the end of the Map's iteration order (most recent).
+  map.delete(key);
+  map.set(key, current + 1);
+
+  if (map.size <= capacity) return 0;
+
+  const target = Math.max(1, Math.floor(capacity * 0.9));
+  const excess = map.size - target;
+  // Array.prototype.sort is stable, so equal counts keep recency order (oldest first).
+  const victims = Array.from(map.entries())
+    .sort((a, b) => a[1] - b[1])
+    .slice(0, excess);
+  for (const [victim] of victims) {
+    map.delete(victim);
+  }
+  return victims.length;
+}
+
+/** Construction options for {@link MetricsCollector}. */
+export interface MetricsOptions {
+  /**
+   * Cap on distinct users tracked per platform and on per-user message counts
+   * (default {@link DEFAULT_MAX_TRACKED_USERS}). Also applied to per-channel counts.
+   */
+  maxTrackedUsers?: number;
+}
+
 export interface MetricsData {
   // Message statistics
   messagesDiscordToIRC: number;
@@ -27,9 +110,10 @@ export interface MetricsData {
   pmMessagesExchanged: number;
   pmThreadsArchived: number;
   
-  // User activity
-  uniqueDiscordUsers: Set<string>;
-  uniqueIRCUsers: Set<string>;
+  // User activity. Both sets are capped (see CappedSet): past the cap `size` is a lower
+  // bound and the set's `saturated` flag is true.
+  uniqueDiscordUsers: CappedSet;
+  uniqueIRCUsers: CappedSet;
   peakConcurrentUsers: number;
   
   // Performance metrics
@@ -45,6 +129,8 @@ export interface MetricsData {
   ircLastActivity: number;
 
   // Channel activity
+  // Both maps are bounded (see incrementBoundedCount): past the cap the lowest counts are
+  // evicted, so they describe the most active channels/users rather than every one seen.
   channelActivity: Map<string, number>; // channel -> message count
   userActivity: Map<string, number>; // user -> message count
 }
@@ -70,9 +156,21 @@ export class MetricsCollector {
   private recentMessages: number[] = [];
   private recentErrors: number[] = [];
   private latencyWindow: number[] = [];
+
+  /** Cap applied to the per-user sets and per-user/per-channel count maps. */
+  private readonly maxTrackedUsers: number;
   
-  constructor(persistence: PersistenceService | null = null) {
+  /**
+   * @param persistence Where counters are saved/restored; null keeps metrics in memory only.
+   * @param options Optional bounds; see {@link MetricsOptions}.
+   */
+  constructor(persistence: PersistenceService | null = null, options: MetricsOptions = {}) {
     this.persistence = persistence;
+    const cap = options.maxTrackedUsers ?? DEFAULT_MAX_TRACKED_USERS;
+    if (!Number.isInteger(cap) || cap < 1) {
+      throw new RangeError(`maxTrackedUsers must be a positive integer (got ${cap})`);
+    }
+    this.maxTrackedUsers = cap;
     this.metrics = this.initializeMetrics();
     
     // Save metrics every 5 minutes
@@ -110,8 +208,8 @@ export class MetricsCollector {
       pmThreadsCreated: 0,
       pmMessagesExchanged: 0,
       pmThreadsArchived: 0,
-      uniqueDiscordUsers: new Set(),
-      uniqueIRCUsers: new Set(),
+      uniqueDiscordUsers: new CappedSet(this.maxTrackedUsers),
+      uniqueIRCUsers: new CappedSet(this.maxTrackedUsers),
       peakConcurrentUsers: 0,
       messageLatencyMs: [],
       errorCount: 0,
@@ -452,6 +550,11 @@ discord_irc_messages_total{direction="irc_to_discord"} ${this.metrics.messagesIR
 discord_irc_users_unique{platform="discord"} ${this.metrics.uniqueDiscordUsers.size}
 discord_irc_users_unique{platform="irc"} ${this.metrics.uniqueIRCUsers.size}
 
+# HELP discord_irc_users_unique_saturated 1 if the unique-user count hit its cap and is a lower bound
+# TYPE discord_irc_users_unique_saturated gauge
+discord_irc_users_unique_saturated{platform="discord"} ${this.metrics.uniqueDiscordUsers.saturated ? 1 : 0}
+discord_irc_users_unique_saturated{platform="irc"} ${this.metrics.uniqueIRCUsers.saturated ? 1 : 0}
+
 # HELP discord_irc_commands_total Total commands processed
 # TYPE discord_irc_commands_total counter
 discord_irc_commands_total ${this.metrics.commandsProcessed}
@@ -491,13 +594,16 @@ discord_irc_last_activity_seconds ${this.getTimeSinceIRCActivity() / 1000}
   }
   
   private incrementChannelActivity(channel: string): void {
-    const current = this.metrics.channelActivity.get(channel) || 0;
-    this.metrics.channelActivity.set(channel, current + 1);
+    // Channels normally come from the channel mapping, but PM relays pass a nickname here,
+    // so this map gets the same bound as the per-user one.
+    incrementBoundedCount(this.metrics.channelActivity, channel, this.maxTrackedUsers);
   }
   
   private incrementUserActivity(user: string): void {
-    const current = this.metrics.userActivity.get(user) || 0;
-    this.metrics.userActivity.set(user, current + 1);
+    const evicted = incrementBoundedCount(this.metrics.userActivity, user, this.maxTrackedUsers);
+    if (evicted > 0) {
+      logger.debug(`Metrics: per-user activity map over ${this.maxTrackedUsers} entries; evicted ${evicted} least-active users`);
+    }
   }
   
   private addToRecentMessages(): void {
@@ -524,7 +630,8 @@ discord_irc_last_activity_seconds ${this.getTimeSinceIRCActivity() / 1000}
     if (!this.persistence) return;
     
     try {
-      // Save key metrics to persistence
+      // Only scalar counters are persisted (one bot_metrics row each); the per-user sets and
+      // count maps stay in memory, so the stored form cannot grow with the number of nicks.
       await this.persistence.saveMetric('total_messages', (this.metrics.messagesDiscordToIRC + this.metrics.messagesIRCToDiscord).toString());
       await this.persistence.saveMetric('unique_discord_users', this.metrics.uniqueDiscordUsers.size.toString());
       await this.persistence.saveMetric('unique_irc_users', this.metrics.uniqueIRCUsers.size.toString());

@@ -1,5 +1,6 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { MetricsCollector } from '../lib/metrics';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { CappedSet, MetricsCollector, incrementBoundedCount } from '../lib/metrics';
+import type { PersistenceService } from '../lib/persistence';
 
 describe('MetricsCollector', () => {
   let metrics: MetricsCollector;
@@ -193,5 +194,118 @@ describe('MetricsCollector', () => {
     const summary = metrics.getSummary();
     expect(summary.uptime).toBeGreaterThan(0);
     expect(summary.uptime).toBeLessThan(1000); // Should be very small for new instance
+  });
+});
+
+describe('MetricsCollector bounds (attacker-chosen IRC nicks)', () => {
+  let metrics: MetricsCollector;
+
+  afterEach(() => {
+    metrics.destroy();
+  });
+
+  it('caps the unique IRC user count and reports it as saturated', () => {
+    metrics = new MetricsCollector(null, { maxTrackedUsers: 5 });
+    for (let i = 0; i < 50; i++) {
+      metrics.recordIRCToDiscord(`nick${i}`, '#test');
+    }
+
+    const detailed = metrics.getDetailedMetrics();
+    expect(detailed.uniqueIRCUsers.size).toBe(5);
+    expect(detailed.uniqueIRCUsers.saturated).toBe(true);
+    expect(detailed.uniqueDiscordUsers.saturated).toBe(false);
+    expect(metrics.getSummary().uniqueUsers).toBe(5);
+    expect(metrics.exportPrometheusMetrics()).toContain('discord_irc_users_unique_saturated{platform="irc"} 1');
+    // Every message is still counted even though the identities are not all kept.
+    expect(detailed.messagesIRCToDiscord).toBe(50);
+  });
+
+  it('keeps per-user activity bounded and retains the most active users', () => {
+    metrics = new MetricsCollector(null, { maxTrackedUsers: 10 });
+    for (let i = 0; i < 5; i++) {
+      metrics.recordIRCToDiscord('regular', '#test');
+    }
+    for (let i = 0; i < 1000; i++) {
+      metrics.recordIRCToDiscord(`flood${i}`, '#test');
+    }
+
+    const detailed = metrics.getDetailedMetrics();
+    expect(detailed.userActivity.size).toBeLessThanOrEqual(10);
+    expect(detailed.userActivity.get('irc:regular')).toBe(5);
+    expect(metrics.getSummary().topUsers[0]).toEqual({ user: 'irc:regular', messages: 5 });
+  });
+
+  it('clears saturation on reset', () => {
+    metrics = new MetricsCollector(null, { maxTrackedUsers: 2 });
+    for (let i = 0; i < 3; i++) metrics.recordIRCToDiscord(`n${i}`, '#test');
+    expect(metrics.getDetailedMetrics().uniqueIRCUsers.saturated).toBe(true);
+
+    metrics.resetMetrics();
+    const detailed = metrics.getDetailedMetrics();
+    expect(detailed.uniqueIRCUsers.size).toBe(0);
+    expect(detailed.uniqueIRCUsers.saturated).toBe(false);
+    expect(detailed.uniqueIRCUsers.capacity).toBe(2);
+  });
+
+  it('rejects a non-positive cap', () => {
+    expect(() => new MetricsCollector(null, { maxTrackedUsers: 0 })).toThrow(RangeError);
+    metrics = new MetricsCollector(null);
+  });
+
+  it('persists only scalar counters and restores from previously saved rows', async () => {
+    const store = new Map<string, string>([
+      // Rows as written by earlier versions
+      ['total_messages', '11'],
+      ['unique_irc_users', '123456'],
+      ['commands_processed', '4'],
+    ]);
+    const persistence = {
+      saveMetric: vi.fn((key: string, value: string) => { store.set(key, value); }),
+      getMetric: vi.fn((key: string) => store.get(key) ?? null),
+    } as unknown as PersistenceService;
+
+    metrics = new MetricsCollector(persistence, { maxTrackedUsers: 3 });
+    await metrics.load();
+    expect(metrics.getSummary().totalMessages).toBe(11);
+    expect(metrics.getDetailedMetrics().commandsProcessed).toBe(4);
+
+    for (let i = 0; i < 20; i++) metrics.recordIRCToDiscord(`nick${i}`, '#test');
+    metrics.destroy(); // triggers the final save
+    await new Promise(resolve => setImmediate(resolve));
+    await new Promise(resolve => setImmediate(resolve));
+
+    expect(store.get('unique_irc_users')).toBe('3');
+    expect(store.get('total_messages')).toBe('31');
+    for (const value of store.values()) {
+      expect(value).toMatch(/^\d+$/);
+    }
+    metrics = new MetricsCollector(null);
+  });
+});
+
+describe('CappedSet', () => {
+  it('accepts re-adds of existing members when full', () => {
+    const set = new CappedSet(2);
+    set.add('a').add('b').add('a');
+    expect(set.size).toBe(2);
+    expect(set.saturated).toBe(false);
+    set.add('c');
+    expect(set.has('c')).toBe(false);
+    expect(set.saturated).toBe(true);
+  });
+});
+
+describe('incrementBoundedCount', () => {
+  it('evicts lowest counts first, oldest first among ties, down to 90% of the cap', () => {
+    const map = new Map<string, number>();
+    for (let i = 0; i < 3; i++) incrementBoundedCount(map, 'busy', 10);
+    for (let i = 0; i < 10; i++) incrementBoundedCount(map, `once${i}`, 10);
+
+    expect(map.size).toBe(9);
+    expect(map.get('busy')).toBe(3);
+    // once0 and once1 were the oldest single-count entries
+    expect(map.has('once0')).toBe(false);
+    expect(map.has('once1')).toBe(false);
+    expect(map.has('once9')).toBe(true);
   });
 });
