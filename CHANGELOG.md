@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+- S3: the stored object's Content-Type now always comes from its file extension. Bridged
+  attachments used to pass Discord's `contentType` through, which the sender's client
+  chooses, so an allowed `.txt` could be stored and served publicly as `text/html`.
+
 ## [1.4.0] - 2026-12-10
 
 Full audit of 1.3.9. Upgrading notes: S3 credential key moves from the database to

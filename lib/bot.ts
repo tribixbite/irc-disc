@@ -2865,8 +2865,7 @@ class Bot {
         userId,
         buffer,
         attachment.name || 'unknown',
-        customFilename,
-        attachment.contentType || undefined
+        customFilename
       );
 
       if (result.success && result.url) {

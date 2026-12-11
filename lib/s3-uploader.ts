@@ -176,14 +176,18 @@ export class S3Uploader {
   }
 
   /**
-   * Upload a file buffer to S3 with a custom filename
+   * Upload a file buffer to S3 with a custom filename.
+   *
+   * The Content-Type always comes from the stored name's extension (see
+   * {@link SUPPORTED_UPLOAD_EXTENSIONS}), never from the caller: a Discord attachment's
+   * `contentType` is whatever the sender's client declared, so trusting it would let a
+   * `.txt` be served as `text/html` from the public bucket.
    */
   async uploadFile(
     userId: string,
-    buffer: Buffer, 
-    originalFilename: string, 
-    customFilename?: string,
-    contentType?: string
+    buffer: Buffer,
+    originalFilename: string,
+    customFilename?: string
   ): Promise<UploadResult> {
     try {
       // Check rate limit
@@ -203,10 +207,7 @@ export class S3Uploader {
         throw new Error(`File type not allowed: ${path.extname(filename) || '(no extension)'}`);
       }
 
-      // Detect content type if not provided
-      if (!contentType) {
-        contentType = this.getContentType(filename);
-      }
+      const contentType = this.getContentType(filename);
 
       await this.putPublicObject({
         Bucket: this.config.bucket,

@@ -83,6 +83,17 @@ describe('S3Uploader behaviour', () => {
     expect(sent).toHaveLength(0);
   });
 
+  it('sets Content-Type from the stored name, ignoring any type a caller passes', async () => {
+    const uploader = new S3Uploader({ ...config, rateLimiter: null });
+    // A Discord attachment's contentType is sender-controlled: an extra argument such as
+    // 'text/html' (what bot.ts used to forward) must not reach S3
+    const upload = uploader.uploadFile.bind(uploader) as (...args: unknown[]) => ReturnType<S3Uploader['uploadFile']>;
+    expect((await upload('u', Buffer.from('<script>'), 'a.txt', 'a.txt', 'text/html')).success).toBe(true);
+    expect((await uploader.uploadFile('u', Buffer.from('x'), 'b.PNG')).success).toBe(true);
+    const types = sent.filter((c) => c.type === 'put').map((c) => c.input.ContentType);
+    expect(types).toEqual(['text/plain', 'image/png']);
+  });
+
   it('rejects invalid keys before contacting S3', async () => {
     const uploader = new S3Uploader({ ...config, rateLimiter: null });
     expect((await uploader.uploadFile('u', Buffer.from('x'), 'a.png', '../a.png')).success).toBe(false);

@@ -66,6 +66,12 @@ history of this file (`git log -p WORKING.md`).
 ## Open
 
 ### P2
+- [ ] Owner decision: HTML on S3. Since 1.4.0 `.html`/`.htm`/`.svg`/`.xml` and extensionless
+      names are refused (stored XSS on a public bucket); 1.3.9 stored them as
+      `application/octet-stream`, so browsers downloaded them. To render HTML, either an
+      opt-in per-guild flag (only safe on a bucket/CDN origin with nothing else on it), or
+      serve as `text/plain`. Fixed 2026-12-11: Content-Type no longer taken from Discord's
+      sender-controlled `attachment.contentType` (bridged uploads), see CHANGELOG.
 - [ ] Rate-limit rejections: bot.ts replies (DM / IRC PM) to every rejected message, so a
       flooding IRC user makes the bot flood back. Reply once per penalty instead. bot.ts
       also classifies rejections by substring of the reason text (TODO in rate-limiter.ts:
