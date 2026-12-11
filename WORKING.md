@@ -58,7 +58,8 @@ history of this file (`git log -p WORKING.md`).
         `IRC_DISC_CONFIG`. Owner should change the NickServ password.
   - [ ] P2 code: warn at startup (or refuse without LOG_LEVEL=debug) when `ircOptions.debug`
         is on, since irc-upd then logs credentials.
-  - [ ] Connect GitHub source + Wait for CI in the dashboard (deploys so far are `railway up`).
+  - [x] GitHub source connected by owner (2026-12-11); pushes to main deploy automatically.
+        Not checked: whether Wait for CI is on (deploys started while/after CI ran).
   - Lesson: `railway up` uploads local file modes; Termux umask 077 made the entrypoint 0700,
     so `su-exec node` failed with Permission denied. Dockerfile now chmods it.
 - Discord token: no rotation needed; verified absent from git history and the tree.
@@ -69,8 +70,8 @@ history of this file (`git log -p WORKING.md`).
 - [x] HTML on S3 (2026-12-11): owner chose a per-guild opt-in, `/s3 config allow_html`
       (text/html; charset=utf-8). Content-Type now always follows the extension (bridged
       uploads used Discord's sender-controlled type); rename resets type + public-read.
-      Pushed but not released to npm (CHANGELOG Unreleased). The live bot needs the
-      Railway deploy from `main`; slash commands re-register on startup.
+      Pushed but not released to npm (CHANGELOG Unreleased). Live on Railway (deploy
+      33e0c5c8 from GitHub: allow_html migration applied, 18 commands registered, IRC ok).
       Not done: extensionless names (`agents-termux`) stay refused (no type to serve);
       objects uploaded before stay `application/octet-stream` until re-uploaded.
 - [ ] Rate-limit rejections: bot.ts replies (DM / IRC PM) to every rejected message, so a
