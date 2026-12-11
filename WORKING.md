@@ -48,9 +48,11 @@ history of this file (`git log -p WORKING.md`).
         Discord connected; **Libera K-lined the bot**: Railway egress IP 162.220.234.146 is
         on DroneBL (127.0.0.17, "automatically determined botnet IPs"). SASL succeeded first,
         so SASL does not exempt it. Put back in maintenance to stop the reconnect loop.
-        Bridge is currently down everywhere. Owner to choose: Railway static outbound IP
-        (Pro; check the IP against DroneBL first), another region, another host, or back to
-        Windows.
+        Fixed 11:02 UTC: workspace is already Pro; enabled HA Static Outbound IPs
+        (152.55.180.241, 152.55.180.242, 162.220.234.241; all clean on DroneBL and EFnet RBL
+        before and after enabling). Egress confirmed 152.55.180.241 from the container.
+        Bridge is up: Discord connected, IRC registered, no 465/K-line.
+        All Railway regions are "Metal" now; region change not needed.
   - [x] That run logged SASL `AUTHENTICATE` and NickServ `IDENTIFY` lines: the config had
         `ircOptions.debug: true` (irc-upd logs every SEND line). Set to false in
         `IRC_DISC_CONFIG`. Owner should change the NickServ password.

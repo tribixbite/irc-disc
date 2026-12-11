@@ -166,6 +166,34 @@ A config error shows in the deploy logs as `Configuration validation failed` (or
 `IRC_DISC_CONFIG is not valid JSON`) and the process exits with code 2. Railway retries it
 up to 10 times and then stops; fixing the variable triggers a fresh deploy.
 
+## IRC networks that block cloud addresses (Libera.Chat and DroneBL)
+
+Libera.Chat refuses connections from addresses on DroneBL or EFnet RBL with
+`465 ... Your host is listed on DroneBL` followed by a K-line. Railway's shared outbound
+addresses can be on DroneBL (2026-12-11: the US East shared address was listed as
+"automatically determined botnet IPs"). Logging in with SASL does not get around it.
+
+Fix used here: **Static Outbound IPs** (Pro plan, no separate fee listed). Before enabling
+them, preview the addresses and check them against both lists:
+
+```bash
+# preview (GraphQL, CLI login token): egressGatewayHAPreview(serviceId, environmentId) { ipv4 }
+# enable:  egressGatewayAssociationCreate(input: { serviceId, environmentId }) { ipv4 }
+# or dashboard: service → Settings → Networking → Enable Static IPs; then redeploy
+for ip in <ip1> <ip2> <ip3>; do
+  rev=$(echo $ip | awk -F. '{print $4"."$3"."$2"."$1}')
+  for bl in dnsbl.dronebl.org rbl.efnetrbl.org; do
+    printf '%s %s: ' $ip $bl; getent hosts $rev.$bl >/dev/null && echo LISTED || echo clean
+  done
+done
+```
+
+Then confirm the egress address from inside the container (maintenance mode keeps the bot
+offline while you check): `ssh <service-host> 'wget -qO- https://api.ipify.org'`. Static
+IPs may still be shared with other Railway customers, so a listing can return later. If it
+does, request removal through the link in the ban message, or ask Libera staff
+(bans@libera.chat) for an exemption.
+
 ## Nickname and NickServ
 
 When its configured nickname is taken and an IRC password is configured
