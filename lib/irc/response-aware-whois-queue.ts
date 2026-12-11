@@ -98,30 +98,35 @@ export class ResponseAwareWhoisQueue {
   }
 
   /**
-   * Wait for RPL_ENDOFWHOIS (318) response for a specific nick
+   * Wait for RPL_ENDOFWHOIS (318) for a specific nick.
+   *
+   * irc-upd emits no per-numeric event for 318 (it folds WHOIS lines into a `whois` event
+   * that WHO replies also trigger), so the numeric is matched on the `raw` event's
+   * `rawCommand`. Servers also send 318 after ERR_NOSUCHNICK, so unknown nicks end promptly.
    */
   private async waitForWhoisResponse(nick: string): Promise<void> {
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         // Timeout - cleanup listener and reject
-        this.ircClient.removeListener('rpl_endofwhois', listener);
+        this.ircClient.removeListener('raw', listener);
         reject(new Error(`Timeout: Did not receive WHOIS response for ${nick} within ${this.timeoutMs}ms`));
       }, this.timeoutMs);
 
-      const listener = (message: { args: string[] }) => {
+      const listener = (message: { rawCommand?: string; args?: string[] }) => {
         // RPL_ENDOFWHOIS format: :server 318 <our_nick> <target_nick> :End of /WHOIS list.
-        // args[1] is the target nick
-        const responseNick = message.args[1];
+        // args[1] is the target nick; servers may echo it with different case.
+        if (message.rawCommand !== '318') return;
+        const responseNick = message.args?.[1];
 
-        if (responseNick === nick) {
+        if (responseNick !== undefined && responseNick.toLowerCase() === nick.toLowerCase()) {
           clearTimeout(timer);
-          this.ircClient.removeListener('rpl_endofwhois', listener);
+          this.ircClient.removeListener('raw', listener);
           resolve();
         }
       };
 
       // Attach listener before sending request
-      this.ircClient.on('rpl_endofwhois', listener);
+      this.ircClient.on('raw', listener);
 
       // Send the WHOIS request
       try {
@@ -130,7 +135,7 @@ export class ResponseAwareWhoisQueue {
       } catch (error) {
         // Failed to send WHOIS - cleanup and reject
         clearTimeout(timer);
-        this.ircClient.removeListener('rpl_endofwhois', listener);
+        this.ircClient.removeListener('raw', listener);
         reject(error instanceof Error ? error : new Error(String(error)));
       }
     });

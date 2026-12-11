@@ -127,9 +127,6 @@ export class IRCUserManager {
   constructor(ircClient: IRCClient, config: IRCUserManagerConfig = {}) {
     this.ircClient = ircClient;
     this.enableWhois = config.enableWhois ?? false; // Disabled by default to prevent spam
-    // TODO: ResponseAwareWhoisQueue waits for an 'rpl_endofwhois' client event, which
-    // irc-upd 0.11 never emits (it emits 'whois' on 318, and 'raw' for every line), so each
-    // queued WHOIS currently advances only after whoisTimeout. Fix in that class.
     this.whoisQueue = new ResponseAwareWhoisQueue(ircClient, config.whoisTimeout ?? 5000);
     this.serverInfo = {
       name: '',
