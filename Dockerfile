@@ -28,6 +28,9 @@ COPY --from=build /app/package.json ./
 COPY --from=build /app/node_modules ./node_modules
 COPY --from=build /app/dist ./dist
 COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
+# Set the mode here rather than trusting the build context: `railway up` uploads local file
+# modes, and a 0700 checkout (umask 077) left the script unexecutable for `node` after su-exec
+RUN chmod 0755 /usr/local/bin/docker-entrypoint.sh
 
 # Config, database and the S3 key file (<db>.key) live under /data, never in the image.
 # No VOLUME instruction: Railway rejects it (attach a Railway volume at /data instead);
