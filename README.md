@@ -206,9 +206,14 @@ The bridge maintains comprehensive user information:
   },
   "rateLimiting": {
     "enabled": true,
-    "maxMessages": 5,
-    "windowMs": 60000,
-    "blockDuration": 300000
+    "maxMessagesPerMinute": 20,
+    "maxMessagesPerHour": 300,
+    "burstLimit": 5,
+    "burstWindow": 10000,
+    "duplicateMessageThreshold": 3,
+    "duplicateTimeWindow": 30000,
+    "rateLimitCooldownSeconds": 30,
+    "spamCooldownMinutes": 5
   },
   "statusNotifications": {
     "enabled": true,
@@ -258,9 +263,11 @@ The bridge maintains comprehensive user information:
 | `metrics.port` | Metrics server port (default: 3001) |
 | `metrics.host` | Bind address (default: `127.0.0.1`; use `0.0.0.0` to expose it) |
 | `metrics.token` | Require `Authorization: Bearer <token>` on all endpoints except `/health` (or `METRICS_TOKEN`) |
+| `metrics.maxTrackedUsers` | Cap on distinct users and per-user/per-channel counters kept (default 10000); unique-user counts read as "at least N" once reached |
 | `recovery.maxRetries` | IRC reconnection attempts before circuit breaker trips |
 | `recovery.baseDelay` | Initial reconnect backoff in ms (doubles per attempt up to `maxDelay`) |
 | `rateLimiting.enabled` | Set `false` to disable Discord→IRC rate limiting and spam detection |
+| `rateLimiting.*` | Burst/minute/hour limits give a warning and a `rateLimitCooldownSeconds` cooldown (messages rejected until it ends); the 3rd warning, or `duplicateMessageThreshold` identical messages within `duplicateTimeWindow` ms, blocks for `spamCooldownMinutes` |
 | `logLevel` | `error`, `warn`, `info` or `debug` (the `LOG_LEVEL` env var takes precedence) |
 
 Unknown top-level keys are reported as warnings at startup.
@@ -403,9 +410,15 @@ Comprehensive S3 file storage management with per-guild configuration
 **Configuration Commands** (`/s3 config`)
 - `set` - Configure S3 credentials and settings for this server
   - Supports AWS S3, MinIO, DigitalOcean Spaces, Wasabi, and other S3-compatible services
+  - Custom endpoints must be public `https://` URLs: loopback, private, link-local and
+    CGNAT addresses are refused, so a LAN MinIO must go in the bot config's `s3` section
+    (or `S3_ENDPOINT`) instead
   - Credentials are encrypted with AES-256-GCM before storage
   - Per-guild configuration with customizable bucket, region, endpoint, and key prefix
-  - Configurable file size limits (1-100 MB)
+  - Configurable file size limit (1-500 MB, default 100)
+  - Key names may not contain `.`/`..` segments, empty segments, backslashes or control
+    characters; uploads are limited to an allow-list of image, video, audio, PDF, text and
+    archive types (no `.svg`, `.html`, `.xml`, which could run script from the bucket)
 - `view` - Display current S3 configuration (credentials hidden)
 - `test` - Test S3 connection and verify bucket access
 - `remove` - Delete S3 configuration for this server

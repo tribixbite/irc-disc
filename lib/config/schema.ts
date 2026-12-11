@@ -145,7 +145,9 @@ const metricsSchema = z.object({
   enabled: z.boolean().default(false),
   port: z.number().int().positive().default(3001),
   host: z.string().min(1).default('127.0.0.1'),
-  token: z.string().min(16).optional()
+  token: z.string().min(16).optional(),
+  /** Cap on distinct users / per-user and per-channel counters kept in memory (default 10000) */
+  maxTrackedUsers: z.number().int().positive().optional()
 }).optional();
 
 // IRC -> Discord mention detection (MentionDetector)

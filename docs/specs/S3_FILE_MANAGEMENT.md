@@ -70,7 +70,7 @@ CREATE TABLE guild_s3_configs (
   key_prefix TEXT,               -- Optional path prefix
   public_url_base TEXT,          -- Custom CDN URL
   force_path_style INTEGER DEFAULT 0,
-  max_file_size_mb INTEGER DEFAULT 25,
+  max_file_size_mb INTEGER NOT NULL DEFAULT 100,
   allowed_roles TEXT,            -- JSON array of role IDs
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL
@@ -100,7 +100,7 @@ CREATE TABLE guild_s3_configs (
 ### File Restrictions
 
 Per-guild configurable:
-- **Max file size**: Default 25MB, max 100MB
+- **Max file size**: Default 100 MB, max 500 MB
 - **Allowed types** (optional): MIME type allowlist
 - **Blocked types**: Executables (.exe, .bat, .sh, etc.)
 

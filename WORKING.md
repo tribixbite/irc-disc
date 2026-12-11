@@ -5,20 +5,21 @@ history of this file (`git log -p WORKING.md`).
 
 ## Status (2026-12-10)
 
-- npm: `irc-disc@1.3.9` published (from a local checkout). `origin/main` is behind local
-  `main` (4 pre-audit commits + the audit below); no `v1.3.8`/`v1.3.9` tags exist.
-  **Do not push/tag/publish without the owner's explicit go-ahead.**
+- npm: `irc-disc@1.3.9` published; `main` (1.4.0) and tag `v1.3.9` pushed to origin.
+  `v1.4.0` not tagged yet (waits for the npm trusted publisher). CI enabled and green.
 - Audit 2026-12-10 (three independent reviews: core bridge; commands/persistence/S3;
-  build/tests/release) — fixes landed as `4ac11cb..HEAD`, see CHANGELOG [Unreleased].
-- Checks: typecheck clean, lint clean, 288 tests passing (19 files), `npm audit --omit=dev`
+  build/tests/release) — fixes landed as `4ac11cb..HEAD`, see CHANGELOG [1.4.0].
+- Checks: typecheck clean, lint clean, 469 tests passing (28 files), `npm audit --omit=dev`
   1 high (install-time `tar` via sqlite3's prebuild-install). Bun backend verified by hand
-  under bun 1.3.10 (no automated bun test run).
+  under bun 1.3.10 (bun parity test runs locally when bun is installed; skipped in CI).
 - Not verified here: Docker image build (no Docker on this host), GitHub Actions workflows
   (never run; `gh run list` shows no runs), a live Discord/IRC session.
 
 ## Owner decisions (2026-12-10)
 
-- Push `main` + tags approved: `v1.3.9` retroactively at `a119363`, audit work as 1.4.0.
+- Push `main` + tags approved. `v1.3.9` pushed (its old publish workflow failed with a 404:
+  the NPM_TOKEN secret is invalid; 1.3.9 was already on npm). Version bumped to 1.4.0;
+  the `v1.4.0` tag is pushed once the npm trusted publisher is configured.
 - npm trusted publishing: owner configures the trusted publisher on npmjs.com
   (`tribixbite` / `irc-disc` / `npm-publish.yml`, no environment, "Allow npm publish").
   After the first OIDC publish succeeds, the `NPM_TOKEN` repo secret can be deleted.
@@ -31,24 +32,20 @@ history of this file (`git log -p WORKING.md`).
 ## Open
 
 ### P2
-- [ ] Node vs Bun persistence still two hand-written classes; the wrapper asserts the Bun
-      class to the Node type. Extract an `IPersistence` interface + shared schema/crypto.
-      Remaining drift: `max_file_size_mb` default (25 vs 10), `pm_threads.created_at`
-      node-only, bun-only unused `message_mappings`.
-- [ ] Unbounded `uniqueIRCUsers`/`userActivity` in metrics (attacker-chosen IRC nicks).
-- [ ] S3: pagination customId `s3_list_next_${token}_${prefix}` split on `_` (breaks on
-      `_` in prefix/token, 100-char limit); keyPrefix applied twice for info/rename/delete
-      of listed keys; unsanitised folder/name (`..`, leading `/`); slash path skips
-      `isSupportedFileType` (`.svg`/`.html` servable); existence probe treats 403 as
-      "not found"; endpoint SSRF via `/s3 config set` (admin-only, bridged guilds only now).
-- [ ] Interactions that can exceed 3 s before deferring (`/s3 files` DB+decrypt before
-      defer; `/irc-pm close|cleanup`). A shared defer/admin/error wrapper would fix all.
-- [ ] Mention detector: one or two regexes per cached member per IRC message; IRC
-      `nick:` / `nick,` addressing is excluded by the default suffix list.
-- [ ] Rate limiter duplicate-message window applies to the user, not the duplicates;
-      30 s cooldown never enforced.
-- [ ] irc-user-manager parses numeric `message.command`, but irc-upd rewrites commands to
-      names (`rpl_whoisuser`), so WHOIS/WHO/LIST parsing never runs (resolves by timeout).
+- [ ] Rate-limit rejections: bot.ts replies (DM / IRC PM) to every rejected message, so a
+      flooding IRC user makes the bot flood back. Reply once per penalty instead. bot.ts
+      also classifies rejections by substring of the reason text (TODO in rate-limiter.ts:
+      return a structured result). Warnings never decay short of a hard block.
+- [ ] S3: endpoint safety is checked at `/s3 config set` only (no DNS pinning, so
+      rebinding is possible); `/s3 files rename` overwrites an existing target; consider a
+      config opt-in for LAN/http endpoints (self-hosted MinIO) via the command.
+- [ ] Remaining slash handlers not on the shared `runCommand` wrapper (TODO in
+      slash-commands.ts lists them).
+- [ ] Metrics unique-user counts restart from 0 and the next save overwrites the stored
+      value (pre-existing).
+- [ ] CI does not install bun, so the bun-backend parity test in test/persistence.test.ts
+      is skipped there (it runs locally when bun is present).
+- [ ] `@nick` from IRC never becomes a mention (`@` is in the default exclude prefixes).
 
 ### P3
 - [ ] discord.js v13 is unsupported (API v9 still available as of 2026-12). v14 migration

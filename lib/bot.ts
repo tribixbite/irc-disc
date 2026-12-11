@@ -369,12 +369,18 @@ class Bot {
     // Initialize message synchronization
     this.messageSync = new MessageSynchronizer(this);
 
+    // Metrics config: `metrics: { enabled, port, host, token, maxTrackedUsers }`
+    const metricsOptions = (options.metrics ?? {}) as {
+      enabled?: boolean; port?: number; host?: string; token?: string; maxTrackedUsers?: number;
+    };
+
     // Initialize metrics collection
+    const metricsBounds = { maxTrackedUsers: metricsOptions.maxTrackedUsers };
     try {
-      this.metrics = new MetricsCollector(this.persistence);
+      this.metrics = new MetricsCollector(this.persistence, metricsBounds);
     } catch (error) {
       logger.warn('Failed to initialize metrics with persistence, using in-memory metrics:', error);
-      this.metrics = new MetricsCollector(null);
+      this.metrics = new MetricsCollector(null, metricsBounds);
     }
 
     // Initialize rate limiter for message spam protection
@@ -384,7 +390,6 @@ class Bot {
 
     // Initialize metrics HTTP server (optional, disabled by default). Documented config is
     // `metrics: { enabled, port, host }`; a bare `metricsPort` is accepted for older configs.
-    const metricsOptions = (options.metrics ?? {}) as { enabled?: boolean; port?: number; host?: string; token?: string };
     const legacyMetricsPort = options.metricsPort as number | undefined;
     if (metricsOptions.enabled || legacyMetricsPort) {
       this.metricsServer = new MetricsServer(
@@ -503,9 +508,9 @@ class Bot {
 
     const channelUsersData = await this.persistence.getAllChannelUsers();
 
-    // Normalise to Sets: the node backend returns Sets, the bun backend string arrays
+    // Copy each Set so later in-memory changes never alias the persistence layer's data
     for (const [channel, users] of Object.entries(channelUsersData)) {
-      this.channelUsers[channel] = new Set(users as Iterable<string>);
+      this.channelUsers[channel] = new Set(users);
     }
     
     // Load message sync history from persistence

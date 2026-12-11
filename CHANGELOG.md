@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.4.0] - 2026-12-10
+
 Full audit of 1.3.9. Upgrading notes: S3 credential key moves from the database to
 `<dbPath>.key` automatically; slash commands are removed from guilds that are not bridged;
 the metrics server now binds to 127.0.0.1 unless `metrics.host` is set; Node >= 22.
@@ -24,6 +26,11 @@ the metrics server now binds to 127.0.0.1 unless `metrics.host` is set; Node >= 
   identities in `/metrics/detailed`.
 - Join/part/quit and status notices are sent with mentions disabled.
 - `npm audit --omit=dev`: 38 -> 1 (install-time `tar` only); sqlite3 6.
+- S3: user-supplied key names are validated (`..`, empty segments, backslashes, control
+  characters); slash uploads use the file-type allow-list, which no longer includes
+  `.svg`/`.xml`; `/s3 config set` endpoints must be public https URLs.
+- Metrics: per-user and per-channel tracking is capped (`metrics.maxTrackedUsers`,
+  default 10000) so IRC nick churn cannot grow memory without bound.
 
 ### Fixed
 - IRC protocol error replies (401/404/482, CAP NAK) no longer tear down a healthy connection.
@@ -44,6 +51,14 @@ the metrics server now binds to 127.0.0.1 unless `metrics.host` is set; Node >= 
 - S3: buckets with ACLs disabled work, test objects are cleaned up, failed downloads are
   not uploaded, no timer leak per slash command.
 - PM thread creation is serialised per nick (no duplicate threads).
+- Rate limiter: the duplicate-message window applies to the identical messages (repeating
+  "ok" minutes apart no longer blocks), and the rate-limit cooldown is actually enforced.
+- IRC WHO/LIST/WHOIS replies are parsed (they matched irc-upd's renamed commands and only
+  resolved by timeout); the WHOIS queue advances on RPL_ENDOFWHOIS instead of its timeout.
+- IRC `nick: hi` / `nick, hi` addressing mentions the Discord user.
+- S3: list pagination works with long tokens and `_` in prefixes; the key prefix is
+  applied once (listed keys work with info/rename/delete); a 403 on the existence check
+  is reported instead of overwriting; slow commands defer before Discord's 3 s limit.
 
 ### Added
 - `IRC_DISC_CONFIG`: the whole config as JSON in an environment variable, used when no
@@ -53,6 +68,10 @@ the metrics server now binds to 127.0.0.1 unless `metrics.host` is set; Node >= 
   See RAILWAY_SETUP.md.
 
 ### Changed
+- Persistence: one `IPersistence` interface and shared schema/SQL/crypto for the Node and
+  Bun backends; Bun databases gain `pm_threads.created_at`; `message_mappings` is no
+  longer created. Mention detection caches compiled matchers (several times faster per
+  IRC message with many members).
 - Package ships only `dist/lib` with type declarations; `bun` is no longer an optional
   dependency. CI runs on Node 22/24; publishing uses npm trusted publishing with provenance.
 - Docker image: data under `/data` (`IRC_DISC_DB_PATH=/data/discord-irc.db`), entrypoint
