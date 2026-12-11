@@ -436,12 +436,17 @@ Comprehensive S3 file storage management with per-guild configuration
   - Returns public URL for sharing
   - Supports custom folder prefixes
   - Validates file size against configured limits
+  - A name that is already taken gets a timestamp added; `overwrite:true` replaces the
+    file instead and keeps its URL (for example to re-upload a file with a corrected type)
   - Rate limited: 5 uploads per 10 minutes per user
 - `list` - Browse uploaded files with interactive pagination
   - Filter by folder prefix
   - Shows file sizes and last modified timestamps
   - Interactive "Next →" button to load more results (20 files per page)
   - Uses AWS S3 continuation tokens for efficient large bucket navigation
+- `search` - Find files whose name contains some text (case-insensitive), optionally under
+  a folder prefix. S3 can only list by prefix, so this scans up to 10,000 names and shows
+  up to 25 matches; the footer says whether the scan covered everything
 - `info` - Get detailed file information
   - View file metadata (size, type, last modified, ETag)
   - Display public URL for sharing
@@ -449,10 +454,15 @@ Comprehensive S3 file storage management with per-guild configuration
 - `rename` - Rename files in S3
   - Updates file key/path
   - Returns new public URL
-  - Uses copy+delete operation
+  - Uses copy+delete operation; the copy gets the Content-Type of the new name and stays
+    public
+  - Refuses to overwrite an existing file, to rename a file onto itself, or to rename a
+    file that does not exist
 - `delete` - Delete files with confirmation
+  - Reports a missing file instead of asking for confirmation
   - Interactive button-based confirmation
-  - 60-second timeout for safety
+  - 60-second timeout for safety (buttons left over from before a restart answer that the
+    confirmation expired)
   - Prevents accidental deletion
 
 **Share** (`/s3 share`)
@@ -463,6 +473,7 @@ Comprehensive S3 file storage management with per-guild configuration
   - Optional message/caption support
   - Target channel selection (defaults to current channel)
   - Optional folder organization
+  - `overwrite:true` replaces a file with the same name, as in `upload`
   - Rate limited: 5 uploads per 10 minutes per user
 
 **Status** (`/s3 status`)

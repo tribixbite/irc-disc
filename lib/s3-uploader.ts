@@ -103,6 +103,16 @@ export interface S3Object {
   etag: string;
 }
 
+/** Result of {@link S3Uploader.searchObjects}. */
+export interface SearchResult {
+  /** Matching objects (relative keys), at most the requested limit. */
+  objects: S3Object[];
+  /** Number of keys examined. */
+  scanned: number;
+  /** False when the scan stopped early (match limit or scan cap) before the end of the listing. */
+  complete: boolean;
+}
+
 export interface ListResult {
   objects: S3Object[];
   isTruncated: boolean;
@@ -413,14 +423,12 @@ export class S3Uploader {
     }
   }
 
-  /**
-   * Check if a file type is supported for upload (HTML only with `allowHtml`)
-   */
   /** True when `.html`/`.htm` may be uploaded (per-guild opt-in). */
   get allowsHtml(): boolean {
     return this.config.allowHtml === true;
   }
 
+  /** Check if a file type is supported for upload (HTML only with `allowHtml`). */
   isSupportedFileType(filename: string): boolean {
     return isSupportedUploadType(filename, { allowHtml: this.config.allowHtml });
   }
@@ -460,6 +468,51 @@ export class S3Uploader {
 
     } catch (error) {
       logger.error('Failed to list S3 objects', { prefix, error: (error as Error).message });
+      throw error;
+    }
+  }
+
+  /**
+   * Case-insensitive substring search over key names (relative to keyPrefix), optionally
+   * under a relative `prefix`. S3 can only list by prefix, so this pages through the
+   * listing (1000 keys per request) and stops after `maxScanned` keys or `limit` matches.
+   */
+  async searchObjects(
+    query: string,
+    options: { prefix?: string; limit?: number; maxScanned?: number } = {}
+  ): Promise<SearchResult> {
+    const needle = query.toLowerCase();
+    const limit = options.limit ?? 25;
+    const maxScanned = options.maxScanned ?? 10_000;
+    const fullPrefix = this.keyPrefix ? `${this.keyPrefix}/${options.prefix ?? ''}` : options.prefix;
+    const objects: S3Object[] = [];
+    let scanned = 0;
+    let token: string | undefined;
+    try {
+      do {
+        const response = await this.client.send(new ListObjectsV2Command({
+          Bucket: this.config.bucket,
+          Prefix: fullPrefix,
+          MaxKeys: Math.min(1000, maxScanned - scanned),
+          ContinuationToken: token
+        }));
+        const contents = response.Contents || [];
+        for (let i = 0; i < contents.length; i++) {
+          scanned++;
+          const obj = contents[i];
+          const key = stripKeyPrefix(this.keyPrefix, obj.Key!);
+          if (!key.toLowerCase().includes(needle)) continue;
+          objects.push({ key, size: obj.Size || 0, lastModified: obj.LastModified || new Date(), etag: obj.ETag || '' });
+          if (objects.length >= limit) {
+            // Complete only if nothing is left unexamined on this page or after it
+            return { objects, scanned, complete: i === contents.length - 1 && response.IsTruncated !== true };
+          }
+        }
+        token = response.IsTruncated ? response.NextContinuationToken : undefined;
+      } while (token && scanned < maxScanned);
+      return { objects, scanned, complete: !token };
+    } catch (error) {
+      logger.error('Failed to search S3 objects', { query, error: (error as Error).message });
       throw error;
     }
   }
@@ -520,6 +573,17 @@ export class S3Uploader {
       // The new name decides what the bucket serves: same allow-list as uploads
       if (!this.isSupportedFileType(newKey)) {
         throw new Error(`File type not allowed: ${path.extname(newKey) || '(no extension)'}`);
+      }
+      // Copy-then-delete onto the same key would delete the file
+      if (fullOldKey === fullNewKey) {
+        throw new Error('The new key is the same as the old key.');
+      }
+      if (!(await this.objectExists(oldKey))) {
+        throw new Error(`File not found: ${oldKey}`);
+      }
+      // Never overwrite: a rename must not destroy another file
+      if (await this.objectExists(newKey)) {
+        throw new Error(`${newKey} already exists. Delete it first or choose another name.`);
       }
 
       // Copy object to new key. CopySource must be URL-encoded (spaces, unicode, '+').

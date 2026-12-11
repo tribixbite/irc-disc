@@ -6,6 +6,7 @@ import {
   s3Command,
   handleSlashCommand,
   handleButtonInteraction,
+  activeDeleteConfirmations,
 } from '../lib/slash-commands';
 import type Bot from '../lib/bot';
 
@@ -60,7 +61,7 @@ describe('Slash Commands', () => {
     const filesGroup = data.options!.find((opt) => opt.name === 'files');
     expect(filesGroup).toBeDefined();
     expect(filesGroup!.type).toBe('SUB_COMMAND_GROUP');
-    expect(filesGroup!.options).toHaveLength(5); // upload, list, info, rename, delete
+    expect(filesGroup!.options).toHaveLength(6); // upload, list, search, info, rename, delete
 
     // Verify file operation commands exist
     const subcommandNames = filesGroup!.options!.map((opt) => opt.name);
@@ -74,7 +75,7 @@ describe('Slash Commands', () => {
     const shareCommand = data.options!.find((opt) => opt.name === 'share');
     expect(shareCommand).toBeDefined();
     expect(shareCommand!.type).toBe('SUB_COMMAND');
-    expect(shareCommand!.options).toHaveLength(5); // file, channel, message, folder, name
+    expect(shareCommand!.options).toHaveLength(6); // file, channel, message, folder, name, overwrite
 
     // Check status subcommand
     const statusSubcommand = data.options!.find((opt) => opt.name === 'status');
@@ -126,10 +127,18 @@ describe('Slash command guild restriction', () => {
     expect(interaction.reply).toHaveBeenCalledOnce();
   });
 
-  it('leaves S3 delete confirmation buttons to their collector', async () => {
-    const interaction = makeInteraction('bridged-guild', { customId: 's3_delete_confirm' });
+  it('leaves S3 delete confirmation buttons to their live collector', async () => {
+    activeDeleteConfirmations.add('m-live');
+    const interaction = makeInteraction('bridged-guild', { customId: 's3_delete_confirm', message: { id: 'm-live' } });
     await handleButtonInteraction(interaction as never, makeBot(['bridged-guild']));
     expect(interaction.reply).not.toHaveBeenCalled();
+    activeDeleteConfirmations.delete('m-live');
+  });
+
+  it('answers an S3 delete button whose collector is gone (timeout or restart)', async () => {
+    const interaction = makeInteraction('bridged-guild', { customId: 's3_delete_confirm', message: { id: 'm-old' } });
+    await handleButtonInteraction(interaction as never, makeBot(['bridged-guild']));
+    expect(interaction.reply).toHaveBeenCalledWith(expect.objectContaining({ content: expect.stringMatching(/expired/), ephemeral: true }));
   });
 
   it('never throws when the error reply itself fails (expired interaction)', async () => {

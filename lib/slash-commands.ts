@@ -14,7 +14,7 @@ import {
 import { S3_KEY_ENV } from './s3-key-store';
 import { logger } from './logger';
 import Bot from './bot';
-import { S3Uploader, ListResult } from './s3-uploader';
+import { S3Uploader, ListResult, S3Object, isS3NotFoundError } from './s3-uploader';
 import type { S3Config } from './persistence';
 import { IRCChannelUser, IRCChannelListItem, IRCUserInfo } from './irc-user-manager';
 import { createDefaultS3RateLimiter } from './s3-rate-limiter';
@@ -1199,7 +1199,7 @@ interface UploadTarget {
  *
  * @throws {S3KeyError} for an invalid folder or name; Error for a disallowed type
  */
-async function resolveUploadTarget(uploader: S3Uploader, folder: string | undefined, filename: string): Promise<UploadTarget> {
+async function resolveUploadTarget(uploader: S3Uploader, folder: string | undefined, filename: string, overwrite = false): Promise<UploadTarget> {
   const name = normalizeS3Key(filename, { label: 'file name' });
   // The uploader knows whether this guild opted in to HTML (/s3 config allow_html)
   if (!uploader.isSupportedFileType(name)) {
@@ -1209,7 +1209,8 @@ async function resolveUploadTarget(uploader: S3Uploader, folder: string | undefi
   const cleanFolder = folder ? normalizeS3Key(folder, { label: 'folder' }) : undefined;
   const requested = normalizeS3Key(cleanFolder ? `${cleanFolder}/${name}` : name);
 
-  if (!(await uploader.objectExists(requested))) return { key: requested };
+  // overwrite: replace the object in place (same URL), e.g. to fix an old file's Content-Type
+  if (overwrite || !(await uploader.objectExists(requested))) return { key: requested };
 
   // Taken: insert a timestamp before the extension of the last path segment
   const slash = requested.lastIndexOf('/');
@@ -1221,6 +1222,40 @@ async function resolveUploadTarget(uploader: S3Uploader, folder: string | undefi
     : `${dir}${base}_${Date.now()}`;
   return { key: normalizeS3Key(renamed), renamedFrom: requested };
 }
+
+/** Discord's limit on an embed field value. */
+const EMBED_FIELD_MAX = 1024;
+
+/** Cut `text` to an embed field value, marking the cut. */
+function fieldValue(text: string): string {
+  return text.length <= EMBED_FIELD_MAX ? text : `${text.substring(0, EMBED_FIELD_MAX - 1)}…`;
+}
+
+/**
+ * One line per object (`key` - size - date), as many whole lines as fit in an embed field;
+ * a final line counts the ones left out, instead of cutting a line in half.
+ */
+function formatObjectLines(objects: S3Object[]): string {
+  const lines = objects.map(obj => {
+    const sizeKB = (obj.size / 1024).toFixed(2);
+    const date = obj.lastModified.toISOString().split('T')[0];
+    return `\`${obj.key}\` - ${sizeKB} KB - ${date}`;
+  });
+  let text = '';
+  for (let i = 0; i < lines.length; i++) {
+    const more = `\n…and ${lines.length - i} more`;
+    const next = text ? `${text}\n${lines[i]}` : lines[i];
+    // Keep room for the "and N more" line unless this is the last one
+    if (next.length > EMBED_FIELD_MAX - (i < lines.length - 1 ? more.length : 0)) {
+      return text ? `${text}${more}` : fieldValue(lines[i]);
+    }
+    text = next;
+  }
+  return text;
+}
+
+/** Message ids of delete confirmations whose button collector is still running (exported for tests). */
+export const activeDeleteConfirmations = new Set<string>();
 
 /**
  * Embed and "Next" button for one page of `/s3 files list`. The button state is kept in
@@ -1236,12 +1271,7 @@ function buildS3ListPage(
   const embed = new MessageEmbed().setTitle(`📁 Files in ${config.bucket}`).setColor('#3498db').setTimestamp();
   if (prefix) embed.setDescription(`Prefix: \`${prefix}\``);
 
-  const fileList = result.objects.map(obj => {
-    const sizeKB = (obj.size / 1024).toFixed(2);
-    const date = obj.lastModified.toISOString().split('T')[0];
-    return `\`${obj.key}\` - ${sizeKB} KB - ${date}`;
-  }).join('\n');
-  embed.addField(`Files (${result.objects.length})`, fileList.substring(0, 1024), false);
+  embed.addField(`Files (${result.objects.length})`, formatObjectLines(result.objects), false);
 
   const components: MessageActionRow[] = [];
   if (result.isTruncated && result.nextContinuationToken) {
@@ -1413,6 +1443,7 @@ async function handleS3FilesCommands(interaction: CommandInteraction, bot: Bot, 
       const attachment = interaction.options.getAttachment('file', true);
       const folder = interaction.options.getString('folder') || config.defaultFolder || undefined;
       const customName = interaction.options.getString('name') || undefined;
+      const overwrite = interaction.options.getBoolean('overwrite') ?? false;
 
       if (attachment.size > config.maxFileSizeMb * 1024 * 1024) {
         await interaction.editReply({ content: `❌ **Too Large**\n\nSize: ${(attachment.size / 1024 / 1024).toFixed(2)} MB\nMax: ${config.maxFileSizeMb} MB` });
@@ -1422,7 +1453,7 @@ async function handleS3FilesCommands(interaction: CommandInteraction, bot: Bot, 
       try {
         const filename = customName || attachment.name || 'file';
         // Validate name/folder/type and probe for an existing object before downloading
-        const target = await resolveUploadTarget(uploader, folder, filename);
+        const target = await resolveUploadTarget(uploader, folder, filename, overwrite);
         if (target.renamedFrom) {
           await interaction.editReply({
             content: `⚠️ **File Renamed**\n\nOriginal: \`${target.renamedFrom}\`\nRenamed to: \`${target.key}\`\n\nUploading...`
@@ -1478,6 +1509,33 @@ async function handleS3FilesCommands(interaction: CommandInteraction, bot: Bot, 
       break;
     }
 
+    case 'search': {
+      try {
+        const query = interaction.options.getString('query', true).trim();
+        if (!query) { await interaction.editReply({ content: '❌ Enter some text to search for.' }); return; }
+        const rawPrefix = interaction.options.getString('prefix') || undefined;
+        const prefix = rawPrefix ? normalizeS3Key(rawPrefix, { label: 'prefix', allowTrailingSlash: true }) : undefined;
+        const result = await uploader.searchObjects(query, { prefix });
+
+        const embed = new MessageEmbed().setTitle(`🔎 Search in ${config.bucket}`).setColor('#3498db').setTimestamp()
+          .setDescription(`Name contains \`${query.substring(0, 200)}\`${prefix ? ` under \`${prefix}\`` : ''} (case-insensitive)`);
+        if (result.objects.length === 0) {
+          embed.addField('Matches', 'None', false);
+        } else {
+          embed.addField(`Matches (${result.objects.length})`, formatObjectLines(result.objects), false);
+        }
+        embed.setFooter({
+          text: result.complete
+            ? `Searched all ${result.scanned} files`
+            : `Stopped after ${result.scanned} files; narrow the search with prefix or a longer query`
+        });
+        await interaction.editReply({ embeds: [embed] });
+      } catch (error) {
+        await interaction.editReply({ content: `❌ Search failed: ${(error as Error).message}` });
+      }
+      break;
+    }
+
     case 'info': {
       try {
         // Keys are relative to the configured prefix, exactly as /s3 files list shows them
@@ -1488,12 +1546,12 @@ async function handleS3FilesCommands(interaction: CommandInteraction, bot: Bot, 
         const embed = new MessageEmbed()
           .setTitle('📄 File Information')
           .setColor('#3498db')
-          .addField('Key', key, false)
+          .addField('Key', fieldValue(key), false)
           .addField('Size', `${(metadata.contentLength / 1024).toFixed(2)} KB (${metadata.contentLength.toLocaleString()} bytes)`, true)
           .addField('Type', metadata.contentType || 'Unknown', true)
           .addField('Modified', metadata.lastModified.toLocaleString(), false)
           .addField('ETag', metadata.etag, false)
-          .addField('URL', url, false)
+          .addField('URL', fieldValue(url), false)
           .setTimestamp();
 
         // Add custom metadata if present
@@ -1501,12 +1559,13 @@ async function handleS3FilesCommands(interaction: CommandInteraction, bot: Bot, 
           const metadataStr = Object.entries(metadata.metadata)
             .map(([k, v]) => `${k}: ${v}`)
             .join('\n');
-          embed.addField('Custom Metadata', metadataStr, false);
+          embed.addField('Custom Metadata', fieldValue(metadataStr), false);
         }
 
         await interaction.editReply({ embeds: [embed] });
       } catch (error) {
-        await interaction.editReply({ content: `❌ Failed to get file info: ${(error as Error).message}` });
+        const message = isS3NotFoundError(error) ? 'File not found. Keys are as `/s3 files list` shows them.' : (error as Error).message;
+        await interaction.editReply({ content: `❌ Failed to get file info: ${message}` });
       }
       break;
     }
@@ -1526,9 +1585,9 @@ async function handleS3FilesCommands(interaction: CommandInteraction, bot: Bot, 
         const embed = new MessageEmbed()
           .setTitle('✅ File Renamed')
           .setColor('#00ff00')
-          .addField('Old Key', oldKey, false)
-          .addField('New Key', newKey, false)
-          .addField('New URL', newUrl, false)
+          .addField('Old Key', fieldValue(oldKey), false)
+          .addField('New Key', fieldValue(newKey), false)
+          .addField('New URL', fieldValue(newUrl), false)
           .setTimestamp();
 
         await interaction.editReply({ embeds: [embed] });
@@ -1541,13 +1600,18 @@ async function handleS3FilesCommands(interaction: CommandInteraction, bot: Bot, 
     case 'delete': {
       try {
         const key = normalizeS3Key(interaction.options.getString('key', true));
+        // S3 reports success for deleting a missing key, so check first
+        if (!(await uploader.objectExists(key))) {
+          await interaction.editReply({ content: `❌ File not found: \`${key}\`. Keys are as \`/s3 files list\` shows them.` });
+          return;
+        }
 
         // Show confirmation warning
         const embed = new MessageEmbed()
           .setTitle('⚠️  Confirm Deletion')
           .setColor('#ff0000')
           .setDescription(`Are you sure you want to delete this file? **This action cannot be undone.**`)
-          .addField('File', key, false)
+          .addField('File', fieldValue(key), false)
           .addField('Bucket', config.bucket, true)
           .setFooter({ text: 'Use the buttons below to confirm or cancel' });
 
@@ -1576,6 +1640,7 @@ async function handleS3FilesCommands(interaction: CommandInteraction, bot: Bot, 
           time: 60000, // 60 seconds
           filter: (i) => i.user.id === interaction.user.id
         });
+        activeDeleteConfirmations.add(reply.id);
 
         const handleDeleteConfirmation = async (buttonInteraction: MessageComponentInteraction): Promise<void> => {
           await buttonInteraction.deferUpdate();
@@ -1617,6 +1682,7 @@ async function handleS3FilesCommands(interaction: CommandInteraction, bot: Bot, 
         });
 
         collector.on('end', (collected, reason) => {
+          activeDeleteConfirmations.delete(reply.id);
           if (reason === 'time') {
             const timeoutEmbed = new MessageEmbed()
               .setTitle('⏱️ Confirmation Timeout')
@@ -1686,6 +1752,7 @@ async function handleS3ShareCommand(interaction: CommandInteraction, bot: Bot): 
   const userMessage = interaction.options.getString('message') || undefined;
   const folder = interaction.options.getString('folder') || config.defaultFolder || undefined;
   const customName = interaction.options.getString('name') || undefined;
+  const overwrite = interaction.options.getBoolean('overwrite') ?? false;
 
   // Validate file size
   if (attachment.size > config.maxFileSizeMb * 1024 * 1024) {
@@ -1706,7 +1773,7 @@ async function handleS3ShareCommand(interaction: CommandInteraction, bot: Bot): 
     const filename = customName || attachment.name || 'file';
 
     // Validate name/folder/type and probe for an existing object before downloading
-    const target = await resolveUploadTarget(uploader, folder, filename);
+    const target = await resolveUploadTarget(uploader, folder, filename, overwrite);
     if (target.renamedFrom) {
       await interaction.editReply({
         content: `⚠️ **File Renamed**\n\nOriginal: \`${target.renamedFrom}\`\nRenamed to: \`${target.key}\`\n\nUploading and sharing...`
@@ -1802,10 +1869,15 @@ export const s3Command: SlashCommand = {
         { type: 'SUB_COMMAND', name: 'upload', description: 'Upload file to S3', options: [
           { type: 'ATTACHMENT', name: 'file', description: 'File to upload', required: true },
           { type: 'STRING', name: 'folder', description: 'Optional folder', required: false },
-          { type: 'STRING', name: 'name', description: 'Custom filename (default: original name)', required: false }
+          { type: 'STRING', name: 'name', description: 'Custom filename (default: original name)', required: false },
+          { type: 'BOOLEAN', name: 'overwrite', description: 'Replace a file with the same name, keeping its URL (default: add a timestamp)', required: false }
         ]},
         { type: 'SUB_COMMAND', name: 'list', description: 'List files', options: [
           { type: 'STRING', name: 'prefix', description: 'Filter by prefix', required: false }
+        ]},
+        { type: 'SUB_COMMAND', name: 'search', description: 'Find files whose name contains some text', options: [
+          { type: 'STRING', name: 'query', description: 'Text to look for in file names (case-insensitive)', required: true },
+          { type: 'STRING', name: 'prefix', description: 'Only search under this folder', required: false }
         ]},
         { type: 'SUB_COMMAND', name: 'info', description: 'Get file information', options: [
           { type: 'STRING', name: 'key', description: 'File key/path in S3', required: true }
@@ -1823,7 +1895,8 @@ export const s3Command: SlashCommand = {
         { type: 'CHANNEL', name: 'channel', description: 'Target channel (default: current)', required: false },
         { type: 'STRING', name: 'message', description: 'Optional message/caption', required: false },
         { type: 'STRING', name: 'folder', description: 'Optional S3 folder', required: false },
-        { type: 'STRING', name: 'name', description: 'Custom filename (default: original name)', required: false }
+        { type: 'STRING', name: 'name', description: 'Custom filename (default: original name)', required: false },
+        { type: 'BOOLEAN', name: 'overwrite', description: 'Replace a file with the same name, keeping its URL (default: add a timestamp)', required: false }
       ]},
       { type: 'SUB_COMMAND', name: 'status', description: 'Show status' }
     ]
@@ -3719,7 +3792,12 @@ export async function handleButtonInteraction(interaction: ButtonInteraction, bo
 
   // Delete confirmations are acknowledged by the collector on their own message
   // (see the /s3 files delete handler); answering here too would double-acknowledge.
+  // Without a live collector (it timed out, or the bot restarted) nobody would answer,
+  // and Discord shows "interaction failed".
   if (customId.startsWith('s3_delete_')) {
+    if (!activeDeleteConfirmations.has(interaction.message.id)) {
+      await interaction.reply({ content: '⏱️ This confirmation has expired. Run `/s3 files delete` again.', ephemeral: true });
+    }
     return;
   }
 

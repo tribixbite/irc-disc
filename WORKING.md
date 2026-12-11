@@ -79,7 +79,7 @@ history of this file (`git log -p WORKING.md`).
       also classifies rejections by substring of the reason text (TODO in rate-limiter.ts:
       return a structured result). Warnings never decay short of a hard block.
 - [ ] S3: endpoint safety is checked at `/s3 config set` only (no DNS pinning, so
-      rebinding is possible); `/s3 files rename` overwrites an existing target; consider a
+      rebinding is possible); consider a
       config opt-in for LAN/http endpoints (self-hosted MinIO) via the command.
 - [ ] Remaining slash handlers not on the shared `runCommand` wrapper (TODO in
       slash-commands.ts lists them).

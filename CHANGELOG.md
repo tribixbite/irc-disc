@@ -12,6 +12,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   renames, stored as `text/html; charset=utf-8` (default off; new `allow_html` column,
   added to existing databases on startup). Only for a bucket domain that serves nothing
   else. `/s3 config view` shows the setting; `/s3 config set` keeps it.
+- `/s3 files search query:<text> [prefix]`: case-insensitive substring search over file
+  names (scans up to 10,000 keys, shows up to 25 matches, says when the scan was partial).
+- `overwrite` option on `/s3 files upload` and `/s3 share`: replace a file with the same
+  name and keep its URL, instead of adding a timestamp.
 
 ### Security
 - S3: the stored object's Content-Type now always comes from its file extension. Bridged
@@ -22,6 +26,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   renamed to `.txt` was still served as a page).
 
 ### Fixed
+- `/s3 files rename` silently overwrote an existing target, and renaming a file onto its own
+  name deleted it (copy onto itself, then delete). Both are refused now, as is renaming a
+  file that does not exist.
+- `/s3 files delete` asked to confirm deleting a file that does not exist and then reported
+  success; it now says the file was not found. `/s3 files info` says "File not found"
+  instead of S3's bare `UnknownError`.
+- Delete confirmation buttons from before a restart (or after the 60 s timeout) now answer
+  that the confirmation expired instead of failing with "interaction failed".
+- `/s3 files list` cut the file list mid-line at Discord's 1024-character field limit; it
+  now shows whole lines and how many were left out. Long keys and URLs in `info`/`rename`
+  replies are shortened to fit instead of making the reply fail.
 - `/s3 files rename` made objects private on buckets that use ACLs (a copy does not keep
   `public-read`); it now sets it, with the same no-ACL fallback as uploads.
 

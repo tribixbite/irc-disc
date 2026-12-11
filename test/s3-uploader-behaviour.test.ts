@@ -34,6 +34,12 @@ vi.mock('../lib/logger', () => ({
 
 import { S3Uploader } from '../lib/s3-uploader';
 
+/** HeadObject 404 for these full keys (rename targets must not exist); everything else succeeds. */
+const absent = (...keys: string[]) => async (cmd: { type: string; input: Record<string, unknown> }) =>
+  cmd.type === 'head' && keys.includes(cmd.input.Key as string)
+    ? Promise.reject(Object.assign(new Error('NotFound'), { name: 'NotFound', $metadata: { httpStatusCode: 404 } }))
+    : Promise.resolve({});
+
 const config = { region: 'us-east-1', bucket: 'b', accessKeyId: 'a', secretAccessKey: 's' };
 
 describe('S3Uploader behaviour', () => {
@@ -99,7 +105,7 @@ describe('S3Uploader behaviour', () => {
       if (cmd.type === 'copy' && cmd.input.ACL) {
         throw Object.assign(new Error('The bucket does not allow ACLs'), { name: 'AccessControlListNotSupported' });
       }
-      return Promise.resolve({});
+      return absent('b.png')(cmd);
     };
     const uploader = new S3Uploader({ ...config, rateLimiter: null });
     await uploader.renameObject('a.png', 'b.png');
@@ -118,6 +124,32 @@ describe('S3Uploader behaviour', () => {
     expect(sent[0].input).toMatchObject({ Key: 'a.htm', ContentType: 'text/html; charset=utf-8' });
   });
 
+  describe('searchObjects', () => {
+    const page = (keys: string[], next?: string) => ({ Contents: keys.map((Key) => ({ Key, Size: 1 })), IsTruncated: !!next, NextContinuationToken: next });
+
+    it('reports an incomplete scan when it stops at the match limit mid-page', async () => {
+      sendImpl.current = async () => Promise.resolve(page(['x1.png', 'x2.png', 'y.png']));
+      const uploader = new S3Uploader({ ...config, rateLimiter: null });
+      const result = await uploader.searchObjects('x', { limit: 1 });
+      expect(result).toMatchObject({ scanned: 1, complete: false });
+      expect(result.objects.map((o) => o.key)).toEqual(['x1.png']);
+    });
+
+    it('is complete when the limit is reached on the very last key', async () => {
+      sendImpl.current = async () => Promise.resolve(page(['a.png', 'x.png']));
+      const uploader = new S3Uploader({ ...config, rateLimiter: null });
+      expect(await uploader.searchObjects('X', { limit: 1 })).toMatchObject({ scanned: 2, complete: true });
+    });
+
+    it('stops at maxScanned and asks S3 for no more than that', async () => {
+      sendImpl.current = async (cmd) => Promise.resolve(page(Array.from({ length: cmd.input.MaxKeys as number }, (_, i) => `f${i}.png`), 'more'));
+      const uploader = new S3Uploader({ ...config, rateLimiter: null });
+      const result = await uploader.searchObjects('nomatch', { maxScanned: 1500 });
+      expect(sent.map((c) => c.input.MaxKeys)).toEqual([1000, 500]);
+      expect(result).toMatchObject({ scanned: 1500, complete: false, objects: [] });
+    });
+  });
+
   it('rejects invalid keys before contacting S3', async () => {
     const uploader = new S3Uploader({ ...config, rateLimiter: null });
     expect((await uploader.uploadFile('u', Buffer.from('x'), 'a.png', '../a.png')).success).toBe(false);
@@ -130,6 +162,7 @@ describe('S3Uploader behaviour', () => {
     const uploader = new S3Uploader({ ...config, rateLimiter: null });
     const result = await uploader.uploadFile('u', Buffer.from('x'), 'a.png', 'my photos/cat #1.png');
     expect(result.url).toBe('https://b.s3.us-east-1.amazonaws.com/my%20photos/cat%20%231.png');
+    sendImpl.current = absent('c.png');
     await uploader.renameObject('a b.png', 'c.png');
     expect(sent.find((c) => c.type === 'copy')?.input.CopySource).toBe('b/a%20b.png');
   });
@@ -153,7 +186,7 @@ describe('S3Uploader behaviour', () => {
             IsTruncated: false,
           });
         }
-        return Promise.resolve({});
+        return absent('guild-1/docs/c.png')(cmd);
       };
       const uploader = new S3Uploader(prefixed);
 
@@ -171,6 +204,9 @@ describe('S3Uploader behaviour', () => {
       await uploader.deleteObject(listed.objects[1].key);
       expect(sent.map((c) => [c.type, c.input.Key, c.input.CopySource])).toEqual([
         ['head', 'guild-1/docs/a.png', undefined],
+        // rename: source exists, target does not
+        ['head', 'guild-1/docs/a.png', undefined],
+        ['head', 'guild-1/docs/c.png', undefined],
         ['copy', 'guild-1/docs/c.png', 'b/guild-1/docs/a.png'],
         ['delete', 'guild-1/docs/a.png', undefined],
         ['delete', 'guild-1/b.txt', undefined],

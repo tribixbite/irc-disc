@@ -32,7 +32,7 @@ vi.mock('../lib/logger', () => ({
   logger: { info: vi.fn(), debug: vi.fn(), warn: vi.fn(), error: vi.fn() },
 }));
 
-import { handleButtonInteraction, pmCommand, s3Command, s3ListSessions } from '../lib/slash-commands';
+import { activeDeleteConfirmations, handleButtonInteraction, pmCommand, s3Command, s3ListSessions } from '../lib/slash-commands';
 import type Bot from '../lib/bot';
 import type { S3Config } from '../lib/persistence';
 
@@ -238,6 +238,12 @@ describe('/s3 command', () => {
       expect(lastEdit(interaction)).toBe('❌ Error: Forbidden');
     });
 
+    it('overwrite:true replaces an existing object in place without probing', async () => {
+      const { interaction } = upload({ booleans: { overwrite: true } });
+      await s3Command.execute(interaction as never, makeBot() as unknown as Bot);
+      expect(sent.map((c) => [c.type, c.input.Key])).toEqual([['put', 'g1/cat.png']]);
+    });
+
     it('renames instead of overwriting an existing object', async () => {
       const { interaction } = upload({});
       await s3Command.execute(interaction as never, makeBot() as unknown as Bot);
@@ -304,11 +310,76 @@ describe('/s3 command', () => {
     });
 
     it('rename sets Content-Type and public-read from the new name', async () => {
+      sendImpl.current = async (cmd) =>
+        cmd.type === 'head' && cmd.input.Key === 'g1/page.txt'
+          ? Promise.reject(Object.assign(new Error('NotFound'), { name: 'NotFound', $metadata: { httpStatusCode: 404 } }))
+          : Promise.resolve({});
       const { interaction } = makeInteraction({ group: 'files', subcommand: 'rename', strings: { old_key: 'page.html', new_key: 'page.txt' } });
       await s3Command.execute(interaction as never, htmlBot() as unknown as Bot);
       expect(sent.find((c) => c.type === 'copy')?.input).toMatchObject({
         CopySource: 'b/g1/page.html', Key: 'g1/page.txt', MetadataDirective: 'REPLACE', ContentType: 'text/plain', ACL: 'public-read',
       });
+    });
+  });
+
+  describe('files rename/delete/info/search on missing or taken keys', () => {
+    /** head answers 404 for the given relative keys (under prefix g1/), 200 otherwise */
+    const missing = (...keys: string[]) => async (cmd: { type: string; input: Record<string, unknown> }) =>
+      cmd.type === 'head' && keys.map((k) => `g1/${k}`).includes(cmd.input.Key as string)
+        ? Promise.reject(Object.assign(new Error('UnknownError'), { name: 'NotFound', $metadata: { httpStatusCode: 404 } }))
+        : Promise.resolve({});
+    const run = async (subcommand: string, strings: Record<string, string>) => {
+      const { interaction } = makeInteraction({ group: 'files', subcommand, strings });
+      await s3Command.execute(interaction as never, makeBot() as unknown as Bot);
+      return interaction;
+    };
+
+    it('rename refuses to overwrite an existing file', async () => {
+      const interaction = await run('rename', { old_key: 'a.png', new_key: 'b.png' });
+      expect(lastEdit(interaction)).toMatch(/b\.png already exists/);
+      expect(sent.map((c) => c.type)).toEqual(['head', 'head']);
+    });
+
+    it('rename onto the same key does nothing (copy-then-delete would delete the file)', async () => {
+      const interaction = await run('rename', { old_key: 'a.png', new_key: 'a.png' });
+      expect(lastEdit(interaction)).toMatch(/same as the old key/);
+      expect(sent).toHaveLength(0);
+    });
+
+    it('rename reports a missing source', async () => {
+      sendImpl.current = missing('a.png', 'b.png');
+      const interaction = await run('rename', { old_key: 'a.png', new_key: 'b.png' });
+      expect(lastEdit(interaction)).toMatch(/File not found: a\.png/);
+      expect(sent.some((c) => c.type === 'copy' || c.type === 'delete')).toBe(false);
+    });
+
+    it('delete reports a missing file instead of asking to confirm', async () => {
+      sendImpl.current = missing('gone.png');
+      const interaction = await run('delete', { key: 'gone.png' });
+      expect(lastEdit(interaction)).toMatch(/File not found/);
+      expect(sent.map((c) => c.type)).toEqual(['head']);
+    });
+
+    it('info reports a missing file plainly', async () => {
+      sendImpl.current = missing('gone.png');
+      const interaction = await run('info', { key: 'gone.png' });
+      expect(lastEdit(interaction)).toMatch(/File not found/);
+    });
+
+    it('search matches case-insensitively across pages and reports a complete scan', async () => {
+      sendImpl.current = async (cmd) => {
+        if (cmd.type !== 'list') return Promise.resolve({});
+        return Promise.resolve(cmd.input.ContinuationToken
+          ? { Contents: [{ Key: 'g1/docs/Agents-Termux.html', Size: 2048 }], IsTruncated: false }
+          : { Contents: [{ Key: 'g1/cat.png', Size: 1 }, { Key: 'g1/agents.txt', Size: 1 }], IsTruncated: true, NextContinuationToken: 't2' });
+      };
+      const interaction = await run('search', { query: 'AGENTS', prefix: 'docs/' });
+      const lists = sent.filter((c) => c.type === 'list');
+      expect(lists.map((c) => [c.input.Prefix, c.input.ContinuationToken])).toEqual([['g1/docs/', undefined], ['g1/docs/', 't2']]);
+      const embed = lastArg<{ embeds: Array<{ fields: Array<{ name: string; value: string }>; footer: { text: string } }> }>(interaction.editReply).embeds[0];
+      expect(embed.fields[0].name).toBe('Matches (2)');
+      expect(embed.fields[0].value).toContain('`docs/Agents-Termux.html`');
+      expect(embed.footer.text).toBe('Searched all 3 files');
     });
   });
 
@@ -378,6 +449,7 @@ describe('/s3 files list pagination', () => {
   function makeButton(customId: string, userId = 'user-1') {
     const button = {
       customId,
+      message: { id: 'msg-1' },
       guildId: GUILD,
       user: { id: userId },
       deferred: false,
@@ -431,8 +503,10 @@ describe('/s3 files list pagination', () => {
   });
 
   it('still leaves delete confirmations to their collector', async () => {
+    activeDeleteConfirmations.add('msg-1');
     const button = makeButton('s3_delete_confirm');
     await handleButtonInteraction(button as never, makeBot() as unknown as Bot);
+    activeDeleteConfirmations.delete('msg-1');
     expect(button.reply).not.toHaveBeenCalled();
     expect(button.deferUpdate).not.toHaveBeenCalled();
   });
