@@ -26,9 +26,23 @@ process.on('unhandledRejection', (reason: unknown, promise: Promise<unknown>) =>
   // The error is logged and we continue operating
 });
 
+/** Environment variable that may hold the whole JSON config (used on Railway and similar hosts). */
+export const CONFIG_ENV = 'IRC_DISC_CONFIG';
+
+/**
+ * Parse JSON config text. Comments are accepted, as in config.json.
+ * Throws an Error naming `source` when the text is not valid JSON.
+ */
+export function parseConfigText(text: string, source: string): unknown {
+  try {
+    return JSON.parse(stripJsonComments(text));
+  } catch (error) {
+    throw new Error(`${source} is not valid JSON: ${(error as Error).message}`);
+  }
+}
+
 function readJSONConfig(filePath: string): unknown {
-  const configFile = fs.readFileSync(filePath, { encoding: 'utf8' });
-  return JSON.parse(stripJsonComments(configFile));
+  return parseConfigText(fs.readFileSync(filePath, { encoding: 'utf8' }), filePath);
 }
 
 async function readJSConfig(filePath: string): Promise<unknown> {
@@ -112,13 +126,38 @@ function applyEnvironmentOverrides(config: unknown): unknown {
   return overridden;
 }
 
+/**
+ * Load the raw (unvalidated) config. An explicit path always wins; otherwise the
+ * IRC_DISC_CONFIG variable is used if set, else ./config.json.
+ */
+async function loadConfig(explicitPath: string | undefined): Promise<unknown> {
+  const envConfig = process.env[CONFIG_ENV];
+  if (explicitPath === undefined && envConfig && envConfig.trim() !== '') {
+    logger.info(`Using configuration from the ${CONFIG_ENV} environment variable`);
+    return parseConfigText(envConfig, CONFIG_ENV);
+  }
+
+  const completePath = resolve(process.cwd(), explicitPath ?? 'config.json');
+  if (!fs.existsSync(completePath)) {
+    throw new Error(
+      `Config file not found: ${completePath}\n` +
+      `Pass --config <file>, or set ${CONFIG_ENV} to the JSON config.`
+    );
+  }
+  logger.info(`Using configuration file ${completePath}`);
+  return completePath.endsWith('.json')
+    ? readJSONConfig(completePath)
+    : await readJSConfig(completePath);
+}
+
 export async function run(): Promise<void> {
   // Print version and logging info
   logger.info(`irc-disc v${readPackageVersion()}`);
   logger.info(`Log level: ${logger.level} (set LOG_LEVEL or the logLevel config key to change)`);
 
   const args = process.argv.slice(2);
-  let configPath = 'config.json'; // Default to config.json in cwd
+  // Config source precedence: --config <file> > IRC_DISC_CONFIG (JSON text) > ./config.json
+  let configPath: string | undefined;
 
   // Parse arguments
   if (args.length > 0) {
@@ -136,6 +175,9 @@ export async function run(): Promise<void> {
       console.log('  -c, --config <file>  Path to config file (default: config.json)');
       console.log('  -h, --help           Show this help message');
       console.log('');
+      console.log(`Without --config, the ${CONFIG_ENV} environment variable may hold the`);
+      console.log('whole JSON config instead of a file.');
+      console.log('');
       console.log('Examples:');
       console.log('  irc-disc                      # Uses config.json from current directory');
       console.log('  irc-disc -c myconfig.json     # Uses specified config file');
@@ -147,20 +189,13 @@ export async function run(): Promise<void> {
     }
   }
 
-  const completePath = resolve(process.cwd(), configPath);
-
-  // Check if config file exists
-  if (!fs.existsSync(completePath)) {
-    console.error(`Error: Config file not found: ${completePath}`);
-    console.error('');
-    console.error('Usage: irc-disc [-c|--config <config-file>]');
-    console.error('Defaults to config.json in current directory');
+  let config: unknown;
+  try {
+    config = await loadConfig(configPath);
+  } catch (error) {
+    console.error(`Error: ${(error as Error).message}`);
     return process.exit(2);
   }
-
-  let config = completePath.endsWith('.json')
-    ? readJSONConfig(completePath)
-    : await readJSConfig(completePath);
 
   if (!config || typeof config !== 'object') {
     console.error(
@@ -230,5 +265,10 @@ export async function run(): Promise<void> {
 
 // Execute if run directly (when used as CLI entry point)
 if (require.main === module) {
-  void run();
+  // The global handlers above keep a running bot alive, but a failure before the bot
+  // starts must exit non-zero so supervisors (Docker, Railway, systemd) report it.
+  run().catch((error: unknown) => {
+    logger.error('Startup failed:', error);
+    process.exit(1);
+  });
 }

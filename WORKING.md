@@ -16,17 +16,17 @@ history of this file (`git log -p WORKING.md`).
 - Not verified here: Docker image build (no Docker on this host), GitHub Actions workflows
   (never run; `gh run list` shows no runs), a live Discord/IRC session.
 
-## Decisions needed from the owner
+## Owner decisions (2026-12-10)
 
-- [ ] Push `main` and tag? (`v1.3.9` retroactively at `a119363`, then a new version for
-      the audit work, e.g. 1.4.0 since slash-command scope / metrics bind / Node >= 22 change.)
-- [ ] npm trusted publishing: configure a trusted publisher on npmjs.com for
-      `tribixbite/irc-disc` + `npm-publish.yml` (with "Allow npm publish"), or the publish
-      workflow cannot authenticate (it no longer uses NPM_TOKEN).
-- [ ] Railway: keep or remove? `RAILWAY_SETUP.md`, `railway-template.json` describe the
-      removed env-only mode; `railway-deploy.yml` deploys on every push to main.
-- [ ] Rotate the Discord token exported as `DISCORD_TOKEN` in this shell: the old CLI test
-      printed it into an audit agent's tool output before tests were made hermetic.
+- Push `main` + tags approved: `v1.3.9` retroactively at `a119363`, audit work as 1.4.0.
+- npm trusted publishing: owner configures the trusted publisher on npmjs.com
+  (`tribixbite` / `irc-disc` / `npm-publish.yml`, no environment, "Allow npm publish").
+  After the first OIDC publish succeeds, the `NPM_TOKEN` repo secret can be deleted.
+- Railway: keep, and deploy there. Done: `railway.json` (Dockerfile, `/data` volume
+  required), `IRC_DISC_CONFIG`, entrypoint, RAILWAY_SETUP.md. Pending: creating the
+  Railway project/volume/variables and the first deploy (live bot; configured nick is the
+  owner's personal nick, so GHOST would disconnect their IRC client).
+- Discord token: no rotation needed; verified absent from git history and the tree.
 
 ## Open
 
@@ -49,7 +49,6 @@ history of this file (`git log -p WORKING.md`).
       30 s cooldown never enforced.
 - [ ] irc-user-manager parses numeric `message.command`, but irc-upd rewrites commands to
       names (`rpl_whoisuser`), so WHOIS/WHO/LIST parsing never runs (resolves by timeout).
-- [ ] "Never exit" in cli.ts swallows config-parse failures from `void run()` (exit 0).
 
 ### P3
 - [ ] discord.js v13 is unsupported (API v9 still available as of 2026-12). v14 migration

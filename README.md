@@ -119,7 +119,7 @@ npm start -- --config config.json
    - Verify IRC connection in server logs
    - Test message synchronization
 
-[![Deploy on Railway](https://railway.app/button.svg)](https://railway.app/template/irc-disc)
+Deploying to a server? See [Docker](#-docker-deployment) or [Railway](#-cloud-deployment).
 
 ---
 
@@ -269,19 +269,23 @@ Unknown top-level keys are reported as warnings at startup.
 
 ### 🌍 Environment Variables
 
+The bot is configured by a config file (or `IRC_DISC_CONFIG`); environment variables only
+supply the config itself, secrets and a few runtime settings.
+
 ```bash
-# Discord Configuration
+# The whole config as JSON, used when no --config file is given (e.g. on Railway)
+IRC_DISC_CONFIG='{"nickname": "...", "server": "...", "channelMapping": {...}}'
+
+# Secrets (override the matching config keys)
 DISCORD_TOKEN=your_discord_bot_token_here
-DISCORD_CLIENT_ID=your_discord_client_id
+IRC_PASSWORD=server_password
+IRC_SASL_USERNAME=account
+IRC_SASL_PASSWORD=account_password
 
-# IRC Configuration  
-IRC_SERVER=irc.libera.chat
-IRC_NICKNAME=DiscordBot
-IRC_PORT=6697
-IRC_SECURE=true
-
-# Database & Storage
+# Global S3 uploads (override the `s3` config section)
+S3_ENDPOINT=https://s3.example.com
 S3_BUCKET=discord-attachments
+S3_REGION=us-east-1
 S3_ACCESS_KEY_ID=your_access_key
 S3_SECRET_ACCESS_KEY=your_secret_key
 
@@ -569,42 +573,31 @@ npm run typecheck
 
 ### 🐳 Docker Deployment
 
-```dockerfile
-FROM node:18-alpine
+The repository's `Dockerfile` builds a Node 22 Alpine image. Config, database and the S3
+key file live under `/data`; mount it as a volume.
 
-WORKDIR /app
-COPY package*.json ./
-RUN npm ci --only=production
+```bash
+docker build -t irc-disc .
 
-COPY dist/ ./dist/
-COPY config/ ./config/
+# Reads /data/config.json
+docker run -d --name irc-disc --restart unless-stopped \
+  -v "$PWD/data:/data" -e DISCORD_TOKEN irc-disc
 
-EXPOSE 3000
-CMD ["npm", "start"]
+# Or pass the config through the environment instead of a file
+docker run -d --name irc-disc --restart unless-stopped \
+  -v "$PWD/data:/data" -e IRC_DISC_CONFIG="$(cat config.json)" irc-disc
 ```
 
 ```yaml
 # docker-compose.yml
-version: '3.8'
 services:
   irc-disc:
     build: .
+    restart: unless-stopped
     environment:
       - DISCORD_TOKEN=${DISCORD_TOKEN}
-      - IRC_SERVER=${IRC_SERVER}
-      - REDIS_URL=redis://redis:6379
     volumes:
-      - ./config:/app/config
-    depends_on:
-      - redis
-
-  redis:
-    image: redis:7-alpine
-    volumes:
-      - redis_data:/data
-
-volumes:
-  redis_data:
+      - ./data:/data   # holds config.json, discord-irc.db and discord-irc.db.key
 ```
 
 ### 📱 Termux/Android Deployment
@@ -638,37 +631,13 @@ bun dist/lib/cli.js --config config.json
 
 ### ☁️ Cloud Deployment
 
-<details>
-<summary><strong>🚀 Deploy to Railway</strong></summary>
+**Railway** is supported through `railway.json` (Dockerfile build, one replica, a volume
+at `/data` required, config from the `IRC_DISC_CONFIG` variable). Step-by-step setup,
+including the CLI commands: [RAILWAY_SETUP.md](RAILWAY_SETUP.md).
 
-[![Deploy on Railway](https://railway.app/button.svg)](https://railway.app/new/template/irc-disc)
-
-1. Click the deploy button above
-2. Configure environment variables
-3. Connect your GitHub repository
-4. Deploy automatically
-
-</details>
-
-<details>
-<summary><strong>🌊 Deploy to Heroku</strong></summary>
-
-```bash
-# Install Heroku CLI and login
-heroku login
-
-# Create application
-heroku create your-app-name
-
-# Set configuration
-heroku config:set DISCORD_TOKEN=your_token
-heroku config:set IRC_SERVER=irc.libera.chat
-
-# Deploy
-git push heroku main
-```
-
-</details>
+Any other host works the same way if it can run the Docker image (or Node 22+) with a
+persistent disk for the SQLite database. Hosts with an ephemeral filesystem and no
+volumes lose PM threads, message history and S3 settings on every restart.
 
 ---
 

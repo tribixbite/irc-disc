@@ -45,10 +45,24 @@ the metrics server now binds to 127.0.0.1 unless `metrics.host` is set; Node >= 
   not uploaded, no timer leak per slash command.
 - PM thread creation is serialised per nick (no duplicate threads).
 
+### Added
+- `IRC_DISC_CONFIG`: the whole config as JSON in an environment variable, used when no
+  `--config` file is given (for Railway and other hosts without a writable config file).
+- Railway deployment: `railway.json` builds the Dockerfile, requires a volume at `/data`,
+  runs one replica and stops the old deployment before starting the new one.
+  See RAILWAY_SETUP.md.
+
 ### Changed
 - Package ships only `dist/lib` with type declarations; `bun` is no longer an optional
   dependency. CI runs on Node 22/24; publishing uses npm trusted publishing with provenance.
-- Docker/Railway/nixpacks start the CLI (`start:server` no longer exists).
+- Docker image: data under `/data` (`IRC_DISC_DB_PATH=/data/discord-irc.db`), entrypoint
+  fixes volume ownership and runs as `node`; reads `/data/config.json` unless
+  `IRC_DISC_CONFIG` or arguments are given.
+- The CLI exits with code 2 on an unreadable config and 1 on any other startup failure
+  (previously some startup failures exited 0).
+- Removed `nixpacks.toml`, `railway-template.json` (env-only variables that no longer
+  exist) and the Railway GitHub workflow (it used a non-existent action); Railway's GitHub
+  integration deploys instead.
 
 ## [1.3.9] - 2025-12-13
 

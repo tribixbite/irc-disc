@@ -17,17 +17,22 @@ RUN npx tsc -p tsconfig.build.json && npm prune --omit=dev
 # Runtime stage
 FROM node:22-alpine
 WORKDIR /app
-ENV NODE_ENV=production
+ENV NODE_ENV=production \
+    IRC_DISC_DATA_DIR=/data \
+    IRC_DISC_DB_PATH=/data/discord-irc.db
+
+# su-exec lets the entrypoint drop from root to the `node` user after fixing volume ownership
+RUN apk add --no-cache su-exec
 
 COPY --from=build /app/package.json ./
 COPY --from=build /app/node_modules ./node_modules
 COPY --from=build /app/dist ./dist
+COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 
-# Config, database and S3 key file live on a mounted volume, never in the image:
-#   docker run -v ./data:/data -e IRC_DISC_DB_PATH=/data/discord-irc.db \
-#     irc-disc -c /data/config.json
-VOLUME ["/data"]
-USER node
-
-ENTRYPOINT ["node", "dist/lib/cli.js"]
-CMD ["--config", "/data/config.json"]
+# Config, database and the S3 key file (<db>.key) live under /data, never in the image.
+# No VOLUME instruction: Railway rejects it (attach a Railway volume at /data instead);
+# with plain Docker mount one explicitly:
+#   docker run -v ./data:/data irc-disc                  # reads /data/config.json
+#   docker run -v ./data:/data -e IRC_DISC_CONFIG="$(cat config.json)" irc-disc
+# The entrypoint starts as root only to chown the data dir, then runs as `node`.
+ENTRYPOINT ["/usr/local/bin/docker-entrypoint.sh"]

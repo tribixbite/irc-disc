@@ -181,11 +181,8 @@ Result: Thread named "💬 Chat with john_doe"
 4. **Monitoring**: Check bot logs for PM-related errors
 5. **User Education**: Inform users about the PM feature and how to use it
 
-## Railway Environment Variables
+## Railway
 
-For Railway deployment, use these environment variables:
-```bash
-PM_CHANNEL_ID=123456789012345678    # Discord channel ID
-PM_THREAD_PREFIX="PM: "             # Thread name prefix  
-PM_AUTO_ARCHIVE=60                  # Minutes until auto-archive
-```
+PM settings have no environment variables of their own. On Railway they go in the
+`privateMessages` section of the `IRC_DISC_CONFIG` variable, like any other config key;
+see [RAILWAY_SETUP.md](../RAILWAY_SETUP.md).
