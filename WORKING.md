@@ -40,6 +40,10 @@ history of this file (`git log -p WORKING.md`).
         Deployed via `railway up` with `IRC_DISC_MAINTENANCE=1`; DB uploaded to
         /data/discord-irc.db (round-trip sha256 matches). SSH key `termux-phone` registered
         with Railway (needed by `railway volume files` / `railway ssh`).
+  - [x] railway.json is not read by Railway any more (empty fileServiceManifest). Applied
+        dockerfilePath, overlapSeconds 0, drainingSeconds 15, watchPatterns via GraphQL
+        `serviceInstanceUpdate`; restart ON_FAILURE/10 and 1 replica are the defaults.
+        P3: decide whether to replace railway.json with Railway's new `.railway/railway.ts`.
   - [ ] Owner confirms the Windows RUN.bat loop is closed, then
         `railway variable delete IRC_DISC_MAINTENANCE` starts the bridge; watch logs.
   - [ ] Connect GitHub source + Wait for CI in the dashboard (deploys so far are `railway up`).
