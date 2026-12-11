@@ -28,9 +28,23 @@ history of this file (`git log -p WORKING.md`).
   required), `IRC_DISC_CONFIG`, entrypoint, RAILWAY_SETUP.md. Pending: creating the
   Railway project/volume/variables and the first deploy (live bot; configured nick is the
   owner's personal nick, so GHOST would disconnect their IRC client).
-  The live bridge runs on another machine (not this host); migration procedure (upload
-  db/key with `railway volume files upload` before the first deploy) is in
-  RAILWAY_SETUP.md "Moving an existing bridge". The local `discord-irc.db` here is not it.
+  The live bridge ran on Windows (RUN.bat restart loop, bun runtime, Dropbox dir); its
+  files were copied to ~/storage/shared/irc-disc/. Migration (2026-12-11), see
+  RAILWAY_SETUP.md "Moving an existing bridge":
+  - [x] WAL merged with `sqlite3 .backup` (integrity ok: 1 PM thread, 4 channel_users,
+        1 guild S3 config, 10 metrics incl. legacy S3 key). 1.4.0 dist opened a copy under
+        node: key migrated to `.key`, S3 config decrypts.
+  - [x] Config: Windows `dbPath` removed, `nickServGhost: false` (bot nick is the owner's
+        personal nick); validates, no unknown keys. Stored whole in `IRC_DISC_CONFIG`.
+  - [x] Railway project `irc-disc`, service `irc-disc`, volume `irc-disc-volume` at /data.
+        Deployed via `railway up` with `IRC_DISC_MAINTENANCE=1`; DB uploaded to
+        /data/discord-irc.db (round-trip sha256 matches). SSH key `termux-phone` registered
+        with Railway (needed by `railway volume files` / `railway ssh`).
+  - [ ] Owner confirms the Windows RUN.bat loop is closed, then
+        `railway variable delete IRC_DISC_MAINTENANCE` starts the bridge; watch logs.
+  - [ ] Connect GitHub source + Wait for CI in the dashboard (deploys so far are `railway up`).
+  - Lesson: `railway up` uploads local file modes; Termux umask 077 made the entrypoint 0700,
+    so `su-exec node` failed with Permission denied. Dockerfile now chmods it.
 - Discord token: no rotation needed; verified absent from git history and the tree.
 
 ## Open
