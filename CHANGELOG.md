@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.5.0] - 2026-12-11
+
+Upgrading notes: the `guild_s3_configs.allow_html` column is added on first start (default
+off). Slash commands re-register on startup with the new `/s3` options.
+
 ### Added
 - `/s3 config allow_html enabled:<bool>`: per-guild opt-in for `.html`/`.htm` uploads and
   renames, stored as `text/html; charset=utf-8` (default off; new `allow_html` column,
