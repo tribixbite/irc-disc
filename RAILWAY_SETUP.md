@@ -5,7 +5,7 @@ service built from the `Dockerfile`:
 
 | File | Role |
 |---|---|
-| `railway.json` | Dockerfile builder; exactly one replica; restart on failure (up to 10 times); **refuses to deploy unless a volume is mounted at `/data`**; old deployment is stopped before the new one starts (`overlapSeconds: 0`) and gets 15 s to disconnect cleanly; redeploys only when code or build files change, not for doc edits |
+| `railway.json` | The intended service settings, kept as a record: Dockerfile build, one replica, restart on failure (up to 10 times), volume at `/data`, old deployment stopped before the new one starts (`overlapSeconds: 0`) with 15 s to disconnect cleanly, redeploys only when code or build files change. **Railway no longer reads this file for new services** (config-as-code was retired on 2026-12-01; a deploy's file manifest comes back empty), so apply the settings in step 2b. |
 | `Dockerfile` | Node 22 Alpine image; sets `IRC_DISC_DB_PATH=/data/discord-irc.db` |
 | `docker-entrypoint.sh` | Hands `/data` to the unprivileged `node` user (Railway mounts volumes root-owned), then starts the CLI |
 
@@ -15,7 +15,8 @@ connections to Discord and IRC.
 ## 1. Create the service
 
 Dashboard: **New Project → Deploy from GitHub repo →** this repository (or your fork).
-The first deploy fails with a missing-volume error until step 2 is done.
+Attach the volume (step 2) before the first deploy, or the database is created in the
+container and lost on the next deploy.
 
 CLI equivalent (from a checkout of the repository):
 
@@ -34,6 +35,32 @@ The volume holds the SQLite database (`discord-irc.db`: PM threads, channel user
 message history, per-guild S3 settings, metrics) and the S3 credential key file
 (`discord-irc.db.key`, created on the first `/s3 config set`). Railway keeps one volume
 per service, so this is also why `numReplicas` is 1: two bots would double-relay.
+
+## 2b. Apply the service settings
+
+Dashboard → service → **Settings**: Dockerfile path `Dockerfile`; restart policy *On
+failure*, 10 retries; **Deploy → Overlap seconds 0, Draining seconds 15**; **Watch paths**
+as listed in `railway.json`. Railway's defaults already give one replica and *On failure*,
+10 retries; without overlap 0, a redeploy can briefly run two bots (double relays and a nick
+clash).
+
+The same settings through the API, with the CLI's login token (service and environment ids
+from `railway status --json`):
+
+```bash
+node -e '
+const tok = require(process.env.HOME + "/.railway/config.json").user.accessToken;
+const [serviceId, environmentId] = process.argv.slice(1);
+const cfg = require("./railway.json");
+const input = { dockerfilePath: cfg.build.dockerfilePath, watchPatterns: cfg.build.watchPatterns,
+  overlapSeconds: cfg.deploy.overlapSeconds, drainingSeconds: cfg.deploy.drainingSeconds };
+fetch("https://backboard.railway.com/graphql/v2", { method: "POST",
+  headers: { "content-type": "application/json", authorization: "Bearer " + tok },
+  body: JSON.stringify({ variables: { serviceId, environmentId, input }, query:
+    "mutation($serviceId:String!,$environmentId:String!,$input:ServiceInstanceUpdateInput!){serviceInstanceUpdate(serviceId:$serviceId,environmentId:$environmentId,input:$input)}" }) })
+  .then(r => r.json()).then(j => console.log(JSON.stringify(j)));
+' <service-id> <environment-id>
+```
 
 ## 3. Set variables
 
