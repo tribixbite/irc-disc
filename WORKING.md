@@ -3,8 +3,11 @@
 Current state and open work. Older round-by-round history (v1.1–v1.3.9) lives in git
 history of this file (`git log -p WORKING.md`).
 
-## Status (2026-12-10)
+## Status (2026-12-11)
 
+- npm: `irc-disc@1.5.0` published from tag `v1.5.0` (OIDC, provenance; run 48884777585):
+  S3 HTML opt-in, files search, upload overwrite, safe rename/delete. Live on Railway
+  (deploy b928a01f, logs show v1.5.0, IRC registered). 489 tests.
 - npm: `irc-disc@1.4.0` published from tag `v1.4.0` by the OIDC trusted-publishing
   workflow (run 48728346418, provenance signed). The `NPM_TOKEN` repo secret is now unused
   and can be deleted. CI enabled and green.
@@ -70,10 +73,12 @@ history of this file (`git log -p WORKING.md`).
 - [x] HTML on S3 (2026-12-11): owner chose a per-guild opt-in, `/s3 config allow_html`
       (text/html; charset=utf-8). Content-Type now always follows the extension (bridged
       uploads used Discord's sender-controlled type); rename resets type + public-read.
-      Pushed but not released to npm (CHANGELOG Unreleased). Live on Railway (deploy
-      33e0c5c8 from GitHub: allow_html migration applied, 18 commands registered, IRC ok).
+      Released in 1.5.0.
       Not done: extensionless names (`agents-termux`) stay refused (no type to serve);
-      objects uploaded before stay `application/octet-stream` until re-uploaded.
+      objects uploaded before stay `application/octet-stream` until re-uploaded
+      (`overwrite:true` keeps their URLs).
+- [ ] Not verified by hand in Discord: allow_html, search, overwrite, the expired-delete
+      reply (handler-level tests only).
 - [ ] Rate-limit rejections: bot.ts replies (DM / IRC PM) to every rejected message, so a
       flooding IRC user makes the bot flood back. Reply once per penalty instead. bot.ts
       also classifies rejections by substring of the reason text (TODO in rate-limiter.ts:
