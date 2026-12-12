@@ -3,8 +3,11 @@
 Current state and open work. Older round-by-round history (v1.1–v1.3.9) lives in git
 history of this file (`git log -p WORKING.md`).
 
-## Status (2026-12-11)
+## Status (2026-12-12)
 
+- npm: `irc-disc@1.6.0` from tag `v1.6.0` (OIDC, provenance; run 48934093762). CI now runs
+  546 tests on node 22/24 with bun installed (parity test no longer skipped). Live on
+  Railway (deploy 5abd5f88: v1.6.0, 18 commands, IRC registered).
 - npm: `irc-disc@1.5.0` published from tag `v1.5.0` (OIDC, provenance; run 48884777585):
   S3 HTML opt-in, files search, upload overwrite, safe rename/delete. Live on Railway
   (deploy b928a01f, logs show v1.5.0, IRC registered). 489 tests.
