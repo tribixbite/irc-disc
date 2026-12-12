@@ -33,34 +33,37 @@ export interface SlashCommand {
   execute: (interaction: CommandInteraction, bot: Bot) => Promise<void>;
 }
 
+/** Shown when a command that needs the IRC connection runs while it is down. */
+const IRC_NOT_CONNECTED_MESSAGE =
+  '❌ **IRC Not Connected**\n\nThe IRC connection is currently down. Please wait for reconnection or check bot status.';
+
 /** Options for {@link runCommand}. */
 interface RunCommandOptions {
   /** Command name, for logs. */
   name: string;
   /**
    * Acknowledge with an ephemeral deferReply before the handler runs. Required for any
-   * handler that does DB, decryption or network work before its first reply: Discord
-   * drops interactions that are not acknowledged within 3 seconds. The handler must
-   * then answer with editReply.
+   * handler that does DB, decryption or network work (or waits on an IRC reply) before
+   * its first reply: Discord drops interactions that are not acknowledged within 3
+   * seconds. The handler must then answer with editReply. Handlers that answer from
+   * memory leave this false and reply directly, which avoids the "thinking..." flash.
    */
   defer: boolean;
   /** Require the Administrator permission (default true). */
   requireAdmin?: boolean;
+  /**
+   * Refuse with an ephemeral reply, before deferring, while the bot's IRC connection is
+   * down. `message` overrides {@link IRC_NOT_CONNECTED_MESSAGE}.
+   */
+  requireIRC?: { bot: Bot; message?: string };
   /** Message shown when the handler throws; receives the error. */
   errorMessage: string | ((error: Error) => string);
 }
 
 /**
- * Shared command wrapper: admin/guild check, early defer, and one error path through
- * {@link replyErrorSafely} (which edits the deferred reply, so the user never sees an
- * endless "thinking..." state).
- *
- * TODO: adopt in the remaining handlers that still reply directly and catch on their
- * own (irc-users, irc-reconnect, irc-ratelimit, irc-metrics, irc-recovery,
- * irc-mentions, irc-status-notifications (its `test` subcommand sends to Discord before
- * replying), irc-userinfo, irc-channelinfo, irc-who, irc-command, irc-lists,
- * irc-channels, pm, irc-dms). They currently reply within the limit or defer
- * themselves, so this was not changed in the focused fix.
+ * Shared command wrapper: admin/guild check, optional IRC connection check, early defer,
+ * and one error path through {@link replyErrorSafely} (which edits the deferred reply, so
+ * the user never sees an endless "thinking..." state, and follows up on an answered one).
  */
 async function runCommand(
   interaction: CommandInteraction,
@@ -73,6 +76,10 @@ async function runCommand(
   }
   if (!interaction.guildId) {
     await interaction.reply({ content: '❌ Server-only command.', ephemeral: true });
+    return;
+  }
+  if (options.requireIRC && !options.requireIRC.bot.isIRCConnected()) {
+    await interaction.reply({ content: options.requireIRC.message ?? IRC_NOT_CONNECTED_MESSAGE, ephemeral: true });
     return;
   }
 
@@ -90,6 +97,22 @@ async function runCommand(
 }
 
 /**
+ * Race `promise` against a timeout that rejects with `message`. The timer is cleared once
+ * the race settles, so a fast answer does not leave a pending timer behind.
+ */
+async function withTimeout<T>(promise: Promise<T>, ms: number, message: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(message)), ms);
+  });
+  try {
+    return await Promise.race([promise, timeout]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
  * Download a Discord attachment. Throws on a non-2xx response so an error page is never
  * uploaded to S3 as if it were the file.
  */
@@ -99,15 +122,6 @@ async function downloadAttachment(url: string): Promise<Buffer> {
     throw new Error(`Failed to download attachment: HTTP ${response.status}`);
   }
   return Buffer.from(await response.arrayBuffer());
-}
-
-// Admin permission check
-function hasAdminPermission(interaction: CommandInteraction): boolean {
-  if (!interaction.member || !interaction.guild) return false;
-
-  // Check if user has administrator permission
-  if (typeof interaction.member.permissions === 'string') return false;
-  return interaction.member.permissions.has(Permissions.FLAGS.ADMINISTRATOR);
 }
 
 /**
@@ -238,15 +252,8 @@ export const usersCommand: SlashCommand = {
   },
   
   async execute(interaction: CommandInteraction, bot: Bot) {
-    if (!hasAdminPermission(interaction)) {
-      await interaction.reply({ 
-        content: '❌ You need administrator permissions to use this command.', 
-        ephemeral: true 
-      });
-      return;
-    }
-
-    try {
+    // Not deferred: answers from the in-memory user tracking
+    await runCommand(interaction, { name: 'irc-users', defer: false, errorMessage: '❌ Failed to retrieve user information.' }, async () => {
       const channelName = interaction.options.getString('channel');
       const embed = new MessageEmbed()
         .setTitle('👥 IRC Channel Users')
@@ -328,14 +335,7 @@ export const usersCommand: SlashCommand = {
       }
 
       await interaction.reply({ embeds: [embed], ephemeral: true });
-      
-    } catch (error) {
-      logger.error('Error in users command:', error);
-      await interaction.reply({ 
-        content: '❌ Failed to retrieve user information.', 
-        ephemeral: true 
-      });
-    }
+    });
   }
 };
 
@@ -470,24 +470,12 @@ export const directPmCommand: SlashCommand = {
   },
 
   async execute(interaction: CommandInteraction, bot: Bot) {
-    // Permission check
-    if (!hasAdminPermission(interaction)) {
-      await interaction.reply({
-        content: '❌ You need administrator permissions to use this command.',
-        ephemeral: true
-      });
-      return;
-    }
+    // Deferred: channel/thread fetches, thread creation and DB writes come first
+    await runCommand(interaction, { name: 'pm', defer: true, errorMessage: '❌ Failed to execute PM command.' }, async () => {
+      const nickname = interaction.options.getString('nickname', true);
+      const message = interaction.options.getString('message');
+      const normalizedNick = nickname.toLowerCase();
 
-    // Defer reply for potentially slow operations
-    await interaction.deferReply({ ephemeral: true });
-
-    // Get parameters
-    const nickname = interaction.options.getString('nickname', true);
-    const message = interaction.options.getString('message');
-    const normalizedNick = nickname.toLowerCase();
-
-    try {
       // Use current channel or configured PM channel
       const channelId = bot.pmChannelId || interaction.channelId;
 
@@ -582,13 +570,7 @@ export const directPmCommand: SlashCommand = {
           await thread.send(`⚠️ **Failed to send message to IRC:** ${(sendError as Error).message}`);
         }
       }
-
-    } catch (error) {
-      logger.error('Error in direct PM command:', error);
-      await interaction.editReply({
-        content: '❌ Failed to execute PM command.'
-      });
-    }
+    });
   }
 };
 
@@ -601,18 +583,12 @@ export const reconnectCommand: SlashCommand = {
   },
   
   async execute(interaction: CommandInteraction, bot: Bot) {
-    if (!hasAdminPermission(interaction)) {
-      await interaction.reply({ 
-        content: '❌ You need administrator permissions to use this command.', 
-        ephemeral: true 
-      });
-      return;
-    }
-
-    try {
-      await interaction.reply({ 
-        content: '🔄 Initiating IRC reconnection...', 
-        ephemeral: true 
+    // Not deferred: replies at once, the reconnect itself runs in the background. A
+    // failure after that reply reaches the user as an ephemeral followUp.
+    await runCommand(interaction, { name: 'irc-reconnect', defer: false, errorMessage: '❌ Failed to reconnect IRC client.' }, async () => {
+      await interaction.reply({
+        content: '🔄 Initiating IRC reconnection...',
+        ephemeral: true
       });
 
       // Disconnect and reconnect IRC client
@@ -623,14 +599,7 @@ export const reconnectCommand: SlashCommand = {
           bot.ircClient.connect();
         }, 2000);
       });
-      
-    } catch (error) {
-      logger.error('Error in reconnect command:', error);
-      await interaction.followUp({ 
-        content: '❌ Failed to reconnect IRC client.', 
-        ephemeral: true 
-      });
-    }
+    });
   }
 };
 
@@ -680,16 +649,8 @@ export const rateLimitCommand: SlashCommand = {
     ]
   },
   async execute(interaction: CommandInteraction, bot: Bot) {
-    // Admin permission check
-    if (!interaction.memberPermissions?.has(Permissions.FLAGS.ADMINISTRATOR)) {
-      await interaction.reply({ 
-        content: '❌ You need Administrator permissions to use this command.', 
-        ephemeral: true 
-      });
-      return;
-    }
-
-    try {
+    // Not deferred: answers from the in-memory rate limiter
+    await runCommand(interaction, { name: 'irc-ratelimit', defer: false, errorMessage: '❌ Failed to execute rate limit command.' }, async () => {
       const subcommand = interaction.options.getSubcommand();
       
       switch (subcommand) {
@@ -790,13 +751,7 @@ export const rateLimitCommand: SlashCommand = {
         }
       }
       
-    } catch (error) {
-      logger.error('Error in rate limit command:', error);
-      await interaction.reply({ 
-        content: '❌ Failed to execute rate limit command.', 
-        ephemeral: true 
-      });
-    }
+    });
   }
 };
 
@@ -835,16 +790,8 @@ export const metricsCommand: SlashCommand = {
     ]
   },
   async execute(interaction: CommandInteraction, bot: Bot) {
-    // Admin permission check
-    if (!interaction.memberPermissions?.has(Permissions.FLAGS.ADMINISTRATOR)) {
-      await interaction.reply({ 
-        content: '❌ You need Administrator permissions to use this command.', 
-        ephemeral: true 
-      });
-      return;
-    }
-
-    try {
+    // Not deferred: answers from in-memory counters
+    await runCommand(interaction, { name: 'irc-metrics', defer: false, errorMessage: '❌ Failed to retrieve metrics information.' }, async () => {
       const subcommand = interaction.options.getSubcommand();
       
       switch (subcommand) {
@@ -947,13 +894,7 @@ export const metricsCommand: SlashCommand = {
         }
       }
       
-    } catch (error) {
-      logger.error('Error in metrics command:', error);
-      await interaction.reply({ 
-        content: '❌ Failed to retrieve metrics information.', 
-        ephemeral: true 
-      });
-    }
+    });
   }
 };
 
@@ -1016,16 +957,8 @@ export const recoveryCommand: SlashCommand = {
     ]
   },
   async execute(interaction: CommandInteraction, bot: Bot) {
-    // Admin permission check
-    if (!interaction.memberPermissions?.has(Permissions.FLAGS.ADMINISTRATOR)) {
-      await interaction.reply({ 
-        content: '❌ You need Administrator permissions to use this command.', 
-        ephemeral: true 
-      });
-      return;
-    }
-
-    try {
+    // Not deferred: every subcommand but `force` answers from memory; `force` defers itself
+    await runCommand(interaction, { name: 'irc-recovery', defer: false, errorMessage: '❌ Failed to execute recovery command.' }, async () => {
       const subcommand = interaction.options.getSubcommand();
       
       switch (subcommand) {
@@ -1155,13 +1088,7 @@ export const recoveryCommand: SlashCommand = {
         }
       }
       
-    } catch (error) {
-      logger.error('Error in recovery command:', error);
-      await interaction.reply({ 
-        content: '❌ Failed to execute recovery command.', 
-        ephemeral: true 
-      });
-    }
+    });
   }
 };
 
@@ -1973,16 +1900,8 @@ export const mentionCommand: SlashCommand = {
     ]
   },
   async execute(interaction: CommandInteraction, bot: Bot) {
-    // Admin permission check
-    if (!interaction.memberPermissions?.has(Permissions.FLAGS.ADMINISTRATOR)) {
-      await interaction.reply({ 
-        content: '❌ You need Administrator permissions to use this command.', 
-        ephemeral: true 
-      });
-      return;
-    }
-
-    try {
+    // Not deferred: reads and updates the in-memory mention detector
+    await runCommand(interaction, { name: 'irc-mentions', defer: false, errorMessage: '❌ Failed to execute mention command.' }, async () => {
       const subcommand = interaction.options.getSubcommand();
       
       switch (subcommand) {
@@ -2055,13 +1974,7 @@ export const mentionCommand: SlashCommand = {
         }
       }
       
-    } catch (error) {
-      logger.error('Error in mention command:', error);
-      await interaction.reply({ 
-        content: '❌ Failed to execute mention command.', 
-        ephemeral: true 
-      });
-    }
+    });
   }
 };
 
@@ -2115,16 +2028,8 @@ export const statusNotificationCommand: SlashCommand = {
     ]
   },
   async execute(interaction: CommandInteraction, bot: Bot) {
-    // Admin permission check
-    if (!interaction.memberPermissions?.has(Permissions.FLAGS.ADMINISTRATOR)) {
-      await interaction.reply({ 
-        content: '❌ You need Administrator permissions to use this command.', 
-        ephemeral: true 
-      });
-      return;
-    }
-
-    try {
+    // Deferred: `test` posts to Discord before it can answer
+    await runCommand(interaction, { name: 'irc-status-notifications', defer: true, errorMessage: '❌ Failed to execute status notification command.' }, async () => {
       const subcommand = interaction.options.getSubcommand();
       
       switch (subcommand) {
@@ -2146,15 +2051,14 @@ export const statusNotificationCommand: SlashCommand = {
             .addField('Include Timeouts', config.includeTimeouts ? '✅' : '❌', true)
             .addField('Include Bot Events', config.includeBotEvents ? '✅' : '❌', true);
 
-          await interaction.reply({ embeds: [embed], ephemeral: true });
+          await interaction.editReply({ embeds: [embed] });
           break;
         }
 
         case 'channels': {
           if (!interaction.guild) {
-            await interaction.reply({ 
-              content: '❌ This command can only be used in a server.', 
-              ephemeral: true 
+            await interaction.editReply({
+              content: '❌ This command can only be used in a server.'
             });
             return;
           }
@@ -2182,24 +2086,22 @@ export const statusNotificationCommand: SlashCommand = {
             embed.setDescription('No dedicated channels configured. Notifications will use the main IRC bridge channels.');
           }
 
-          await interaction.reply({ embeds: [embed], ephemeral: true });
+          await interaction.editReply({ embeds: [embed] });
           break;
         }
 
         case 'enable': {
           bot.statusNotifications.updateConfig({ enabled: true });
-          await interaction.reply({ 
-            content: '✅ **Status Notifications Enabled**\n\nJoin/leave/quit notifications will now be sent to configured channels.',
-            ephemeral: true 
+          await interaction.editReply({
+            content: '✅ **Status Notifications Enabled**\n\nJoin/leave/quit notifications will now be sent to configured channels.'
           });
           break;
         }
 
         case 'disable': {
           bot.statusNotifications.updateConfig({ enabled: false });
-          await interaction.reply({ 
-            content: '❌ **Status Notifications Disabled**\n\nNo join/leave/quit notifications will be sent.',
-            ephemeral: true 
+          await interaction.editReply({
+            content: '❌ **Status Notifications Disabled**\n\nNo join/leave/quit notifications will be sent.'
           });
           break;
         }
@@ -2209,9 +2111,8 @@ export const statusNotificationCommand: SlashCommand = {
           const channel = interaction.channel;
           
           if (!channel || !channel.isText()) {
-            await interaction.reply({ 
-              content: '❌ This command must be used in a text channel.', 
-              ephemeral: true 
+            await interaction.editReply({
+              content: '❌ This command must be used in a text channel.'
             });
             return;
           }
@@ -2241,27 +2142,19 @@ export const statusNotificationCommand: SlashCommand = {
           }
 
           if (sent) {
-            await interaction.reply({ 
-              content: `✅ **Test Notification Sent**\n\nSent a test ${notificationType} notification.`,
-              ephemeral: true 
+            await interaction.editReply({
+              content: `✅ **Test Notification Sent**\n\nSent a test ${notificationType} notification.`
             });
           } else {
-            await interaction.reply({ 
-              content: `❌ **Test Notification Failed**\n\nFailed to send ${notificationType} notification. Check that notifications are enabled for this type.`,
-              ephemeral: true 
+            await interaction.editReply({
+              content: `❌ **Test Notification Failed**\n\nFailed to send ${notificationType} notification. Check that notifications are enabled for this type.`
             });
           }
           break;
         }
       }
       
-    } catch (error) {
-      logger.error('Error in status notification command:', error);
-      await interaction.reply({ 
-        content: '❌ Failed to execute status notification command.', 
-        ephemeral: true 
-      });
-    }
+    });
   }
 };
 
@@ -2336,25 +2229,8 @@ export const ircUserInfoCommand: SlashCommand = {
     ]
   },
   async execute(interaction: CommandInteraction, bot: Bot) {
-    // Admin permission check
-    if (!interaction.memberPermissions?.has(Permissions.FLAGS.ADMINISTRATOR)) {
-      await interaction.reply({
-        content: '❌ You need Administrator permissions to use this command.',
-        ephemeral: true
-      });
-      return;
-    }
-
-    // IRC connection check
-    if (!bot.isIRCConnected()) {
-      await interaction.reply({
-        content: '❌ **IRC Not Connected**\n\nThe IRC connection is currently down. Please wait for reconnection or check bot status.',
-        ephemeral: true
-      });
-      return;
-    }
-
-    try {
+    // Not deferred: answers from the in-memory IRC user tracking
+    await runCommand(interaction, { name: 'irc-userinfo', defer: false, requireIRC: { bot }, errorMessage: '❌ Failed to execute IRC user info command.' }, async () => {
       const subcommand = interaction.options.getSubcommand();
 
       switch (subcommand) {
@@ -2554,13 +2430,7 @@ export const ircUserInfoCommand: SlashCommand = {
         }
       }
       
-    } catch (error) {
-      logger.error('Error in IRC user info command:', error);
-      await interaction.reply({ 
-        content: '❌ Failed to execute IRC user info command.', 
-        ephemeral: true 
-      });
-    }
+    });
   }
 };
 
@@ -2611,25 +2481,8 @@ export const ircChannelInfoCommand: SlashCommand = {
     ]
   },
   async execute(interaction: CommandInteraction, bot: Bot) {
-    try {
-      // Admin permission check
-      if (!interaction.memberPermissions?.has(Permissions.FLAGS.ADMINISTRATOR)) {
-        await interaction.reply({
-          content: '❌ You need Administrator permissions to use this command.',
-          ephemeral: true
-        });
-        return;
-      }
-
-      // IRC connection check
-      if (!bot.isIRCConnected()) {
-        await interaction.reply({
-          content: '❌ **IRC Not Connected**\n\nThe IRC connection is currently down. Please wait for reconnection or check bot status.',
-          ephemeral: true
-        });
-        return;
-      }
-
+    // Not deferred: answers from the in-memory channel tracking
+    await runCommand(interaction, { name: 'irc-channelinfo', defer: false, requireIRC: { bot }, errorMessage: '❌ Failed to execute IRC channel info command.' }, async () => {
       const subcommand = interaction.options.getSubcommand();
 
       switch (subcommand) {
@@ -2811,27 +2664,7 @@ export const ircChannelInfoCommand: SlashCommand = {
           break;
         }
       }
-      
-    } catch (error) {
-      logger.error('Error in IRC channel info command:', error);
-
-      // Try to reply, but catch if interaction has expired
-      try {
-        if (!interaction.replied && !interaction.deferred) {
-          await interaction.reply({
-            content: '❌ Failed to execute IRC channel info command.',
-            ephemeral: true
-          });
-        } else if (interaction.deferred) {
-          await interaction.editReply({
-            content: '❌ Failed to execute IRC channel info command.'
-          });
-        }
-      } catch (replyError) {
-        // Interaction expired or already handled - log but don't crash
-        logger.warn('Could not send error reply for IRC channel info command (interaction may have expired):', replyError);
-      }
-    }
+    });
   }
 };
 
@@ -2851,39 +2684,13 @@ export const ircWhoCommand: SlashCommand = {
     ]
   },
   async execute(interaction: CommandInteraction, bot: Bot) {
-    // Admin permission check
-    if (!interaction.memberPermissions?.has(Permissions.FLAGS.ADMINISTRATOR)) {
-      await interaction.reply({
-        content: '❌ You need Administrator permissions to use this command.',
-        ephemeral: true
-      });
-      return;
-    }
-
-    // IRC connection check
-    if (!bot.isIRCConnected()) {
-      await interaction.reply({
-        content: '❌ **IRC Not Connected**\n\nThe IRC connection is currently down. Please wait for reconnection or check bot status.',
-        ephemeral: true
-      });
-      return;
-    }
-
-    try {
+    // Deferred: waits up to 30 s for the server's WHO replies
+    await runCommand(interaction, { name: 'irc-who', defer: true, requireIRC: { bot }, errorMessage: '❌ Failed to execute WHO command.' }, async () => {
       const pattern = interaction.options.getString('pattern', true);
 
-      await interaction.deferReply({ ephemeral: true });
-
       try {
-        // Add timeout protection for WHO query (max 30 seconds)
-        const whoWithTimeout = Promise.race([
-          bot.ircUserManager.whoQuery(pattern),
-          new Promise<never>((_, reject) =>
-            setTimeout(() => reject(new Error('IRC WHO query timed out after 30s')), 30000)
-          )
-        ]);
-
-        const users = await whoWithTimeout;
+        // Timeout protection for the WHO query (max 30 seconds)
+        const users = await withTimeout(bot.ircUserManager.whoQuery(pattern), 30000, 'IRC WHO query timed out after 30s');
         
         if (users.length === 0) {
           await interaction.editReply({ 
@@ -2938,19 +2745,7 @@ export const ircWhoCommand: SlashCommand = {
         });
       }
       
-    } catch (error) {
-      logger.error('Error in IRC WHO command:', error);
-      if (interaction.deferred) {
-        await interaction.editReply({ 
-          content: '❌ Failed to execute WHO command.' 
-        });
-      } else {
-        await interaction.reply({ 
-          content: '❌ Failed to execute WHO command.', 
-          ephemeral: true 
-        });
-      }
-    }
+    });
   }
 };
 
@@ -3034,25 +2829,13 @@ export const ircCommandCommand: SlashCommand = {
     ]
   },
   async execute(interaction: CommandInteraction, bot: Bot) {
-    // Admin permission check
-    if (!interaction.memberPermissions?.has(Permissions.FLAGS.ADMINISTRATOR)) {
-      await interaction.reply({
-        content: '❌ You need Administrator permissions to use this command.',
-        ephemeral: true
-      });
-      return;
-    }
-
-    // IRC connection check
-    if (!bot.isIRCConnected()) {
-      await interaction.reply({
-        content: '❌ **IRC Not Connected**\n\nThe IRC connection is currently down. Cannot send IRC commands.',
-        ephemeral: true
-      });
-      return;
-    }
-
-    try {
+    // Not deferred: commands are queued on the IRC socket without waiting for a reply
+    await runCommand(interaction, {
+      name: 'irc-command',
+      defer: false,
+      requireIRC: { bot, message: '❌ **IRC Not Connected**\n\nThe IRC connection is currently down. Cannot send IRC commands.' },
+      errorMessage: '❌ Failed to execute IRC command.'
+    }, async () => {
       const subcommand = interaction.options.getSubcommand();
 
       switch (subcommand) {
@@ -3213,13 +2996,7 @@ export const ircCommandCommand: SlashCommand = {
         }
       }
       
-    } catch (error) {
-      logger.error('Error in IRC command execution:', error);
-      await interaction.reply({ 
-        content: '❌ Failed to execute IRC command.', 
-        ephemeral: true 
-      });
-    }
+    });
   }
 };
 
@@ -3251,30 +3028,20 @@ export const ircListsCommand: SlashCommand = {
     ]
   },
   async execute(interaction: CommandInteraction, bot: Bot) {
-    // Admin permission check
-    if (!interaction.memberPermissions?.has(Permissions.FLAGS.ADMINISTRATOR)) {
-      await interaction.reply({ 
-        content: '❌ You need Administrator permissions to use this command.', 
-        ephemeral: true 
-      });
-      return;
-    }
-
-    try {
+    // Deferred (as before the runCommand refactor): sends a MODE query to the server
+    await runCommand(interaction, { name: 'irc-lists', defer: true, errorMessage: '❌ Failed to execute lists command.' }, async () => {
       const channel = interaction.options.getString('channel', true);
       const listType = interaction.options.getString('list_type', true);
       
       // Ensure channel starts with #
       const channelName = channel.startsWith('#') ? channel : `#${channel}`;
-      
-      await interaction.deferReply({ ephemeral: true });
-      
+
       try {
         // Send MODE command to query the list
         bot.executeIRCCommand('MODE', channelName, `+${listType}`);
-        
-        // For now, just confirm the command was sent
-        // In a full implementation, you'd collect the responses
+
+        // TODO: collect the list replies (367/368, 728/729, 348/349, 346/347) and show
+        // them here; for now this only confirms that the query was sent.
         const listNames = {
           'b': 'Ban List',
           'q': 'Quiet List', 
@@ -3292,19 +3059,7 @@ export const ircListsCommand: SlashCommand = {
         });
       }
       
-    } catch (error) {
-      logger.error('Error in IRC lists command:', error);
-      if (interaction.deferred) {
-        await interaction.editReply({ 
-          content: '❌ Failed to execute lists command.' 
-        });
-      } else {
-        await interaction.reply({ 
-          content: '❌ Failed to execute lists command.', 
-          ephemeral: true 
-        });
-      }
-    }
+    });
   }
 };
 
@@ -3397,26 +3152,13 @@ export const ircChannelDiscoveryCommand: SlashCommand = {
   },
   
   async execute(interaction: CommandInteraction, bot: Bot) {
-    if (!hasAdminPermission(interaction)) {
-      await interaction.reply({
-        content: '❌ You need administrator permissions to use this command.',
-        ephemeral: true
-      });
-      return;
-    }
-
-    try {
-      // Check IRC connection before proceeding
-      if (!bot.isIRCConnected()) {
-        await interaction.reply({
-          content: '❌ **IRC Not Connected**\n\nThe IRC connection is currently down. Please wait for reconnection or check bot status.',
-          ephemeral: true
-        });
-        return;
-      }
-
-      await interaction.deferReply({ ephemeral: true });
-
+    // Deferred: `list` waits up to 30 s for the server's LIST replies
+    await runCommand(interaction, {
+      name: 'irc-channels',
+      defer: true,
+      requireIRC: { bot },
+      errorMessage: (error) => `❌ Failed to execute IRC channel command: ${error.message}`
+    }, async () => {
       const subcommand = interaction.options.getSubcommand();
 
       switch (subcommand) {
@@ -3426,15 +3168,12 @@ export const ircChannelDiscoveryCommand: SlashCommand = {
           const limit = interaction.options.getInteger('limit') || 50;
 
           try {
-            // Add timeout protection for IRC LIST command (max 30 seconds)
-            const listChannelsWithTimeout = Promise.race([
+            // Timeout protection for the IRC LIST command (max 30 seconds)
+            const channels = await withTimeout(
               bot.ircUserManager.listChannels(pattern || undefined),
-              new Promise<never>((_, reject) =>
-                setTimeout(() => reject(new Error('IRC channel list request timed out after 30s')), 30000)
-              )
-            ]);
-
-            const channels = await listChannelsWithTimeout;
+              30000,
+              'IRC channel list request timed out after 30s'
+            );
             
             // Filter by minimum users
             const filteredChannels = channels
@@ -3576,28 +3315,7 @@ export const ircChannelDiscoveryCommand: SlashCommand = {
           break;
         }
       }
-      
-    } catch (error) {
-      logger.error('Error in IRC channel discovery command:', error);
-
-      // Handle Discord API errors gracefully (interaction timeout, already acknowledged, etc.)
-      try {
-        if (interaction.deferred || interaction.replied) {
-          await interaction.editReply({
-            content: `❌ Failed to execute IRC channel command: ${error instanceof Error ? error.message : 'Unknown error'}`
-          });
-        } else {
-          await interaction.reply({
-            content: `❌ Failed to execute IRC channel command: ${error instanceof Error ? error.message : 'Unknown error'}`,
-            ephemeral: true
-          });
-        }
-      } catch (replyError) {
-        // Interaction token may have expired (>15 min) or connection lost
-        // Just log the error, don't try to reply again
-        logger.error('Failed to send error message to user (interaction may have expired):', replyError);
-      }
-    }
+    });
   }
 };
 
@@ -3612,17 +3330,8 @@ export const dmsCommand: SlashCommand = {
   },
 
   async execute(interaction: CommandInteraction, bot: Bot) {
-    if (!hasAdminPermission(interaction)) {
-      await interaction.reply({
-        content: '❌ You need administrator permissions to use this command.',
-        ephemeral: true
-      });
-      return;
-    }
-
-    await interaction.deferReply({ ephemeral: true });
-
-    try {
+    // Deferred: reads the PM threads from the DB and Discord
+    await runCommand(interaction, { name: 'irc-dms', defer: true, errorMessage: '❌ Failed to fetch DM threads.' }, async () => {
       const threads = await bot.getActivePMThreads();
 
       const embed = new MessageEmbed()
@@ -3659,10 +3368,7 @@ export const dmsCommand: SlashCommand = {
       }
 
       await interaction.editReply({ embeds: [embed] });
-    } catch (error) {
-      logger.error('Failed to list DM threads:', error);
-      await interaction.editReply({ content: '❌ Failed to fetch DM threads.' });
-    }
+    });
   }
 };
 
