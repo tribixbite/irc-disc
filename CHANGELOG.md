@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.6.0] - 2026-12-12
+
+Upgrading notes: new optional config keys `allowPrivateS3Endpoints` and
+`rateLimiting.warningDecayMinutes`. Unique-user counts start being kept across restarts from
+this version (earlier saves held only a count, which cannot be merged). Admin refusals now
+say "administrator" in lowercase for every command.
+
 ### Added
 - `allowPrivateS3Endpoints` (bot config): lets `/s3 config set` accept `http://` and
   private-network endpoints such as a self-hosted MinIO.
