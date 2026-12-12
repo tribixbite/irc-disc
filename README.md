@@ -213,7 +213,8 @@ The bridge maintains comprehensive user information:
     "duplicateMessageThreshold": 3,
     "duplicateTimeWindow": 30000,
     "rateLimitCooldownSeconds": 30,
-    "spamCooldownMinutes": 5
+    "spamCooldownMinutes": 5,
+    "warningDecayMinutes": 60
   },
   "statusNotifications": {
     "enabled": true,
@@ -267,7 +268,8 @@ The bridge maintains comprehensive user information:
 | `recovery.maxRetries` | IRC reconnection attempts before circuit breaker trips |
 | `recovery.baseDelay` | Initial reconnect backoff in ms (doubles per attempt up to `maxDelay`) |
 | `rateLimiting.enabled` | Set `false` to disable Discord→IRC rate limiting and spam detection |
-| `rateLimiting.*` | Burst/minute/hour limits give a warning and a `rateLimitCooldownSeconds` cooldown (messages rejected until it ends); the 3rd warning, or `duplicateMessageThreshold` identical messages within `duplicateTimeWindow` ms, blocks for `spamCooldownMinutes` |
+| `rateLimiting.*` | Burst/minute/hour limits give a warning and a `rateLimitCooldownSeconds` cooldown (messages rejected until it ends); the 3rd warning, or `duplicateMessageThreshold` identical messages within `duplicateTimeWindow` ms, blocks for `spamCooldownMinutes`. Applies in both directions (an IRC sender is told by PM). The sender is told once, when a penalty starts; messages during it are dropped silently. Warnings older than `warningDecayMinutes` (default 60) are forgotten |
+| `allowPrivateS3Endpoints` | Let `/s3 config set` accept `http://` and private-network endpoints, e.g. a self-hosted MinIO (default `false`). Any bridged guild's Discord admins can then make the bot connect to hosts on its own network |
 | `logLevel` | `error`, `warn`, `info` or `debug` (the `LOG_LEVEL` env var takes precedence) |
 
 Unknown top-level keys are reported as warnings at startup.
@@ -411,8 +413,10 @@ Comprehensive S3 file storage management with per-guild configuration
 - `set` - Configure S3 credentials and settings for this server
   - Supports AWS S3, MinIO, DigitalOcean Spaces, Wasabi, and other S3-compatible services
   - Custom endpoints must be public `https://` URLs: loopback, private, link-local and
-    CGNAT addresses are refused, so a LAN MinIO must go in the bot config's `s3` section
-    (or `S3_ENDPOINT`) instead
+    CGNAT addresses are refused. This is checked when the endpoint is set and again on every
+    connection, so a name re-pointed at a private address later is refused too (DNS
+    rebinding). For a LAN MinIO, set `allowPrivateS3Endpoints: true` in the bot config, or
+    use the bot config's own `s3` section (or `S3_ENDPOINT`), which is not restricted
   - Credentials are encrypted with AES-256-GCM before storage
   - Per-guild configuration with customizable bucket, region, endpoint, and key prefix
   - Configurable file size limit (1-500 MB, default 100)

@@ -139,6 +139,31 @@ describe('RateLimiter (chat messages)', () => {
       expect(limiter.checkMessage('u1', 'u1', 'hi')).toBeNull();
     });
 
+    it('reports what kind of rejection it was, and notifies only when a penalty starts', () => {
+      const sixth = (tag: string) => {
+        for (let i = 0; i < 5; i++) expect(limiter.check('u1', 'u1', `${tag} ${i}`)).toBeNull();
+        return limiter.check('u1', 'u1', `${tag} 5`);
+      };
+      expect(sixth('a')).toMatchObject({ kind: 'warning', notify: true });
+      expect(limiter.check('u1', 'u1', 'during')).toMatchObject({ kind: 'penalised', notify: false });
+      vi.advanceTimersByTime(30_000);
+      expect(sixth('b')).toMatchObject({ kind: 'warning', notify: true });
+      vi.advanceTimersByTime(30_000);
+      expect(sixth('c')).toMatchObject({ kind: 'blocked', notify: true });
+      expect(limiter.check('u1', 'u1', 'y')).toMatchObject({ kind: 'penalised', notify: false });
+
+      send('dup', 'u2'); send('dup', 'u2');
+      expect(limiter.check('u2', 'u2', 'dup')).toMatchObject({ kind: 'spam', notify: true });
+    });
+
+    it('forgets warnings after warningDecayMinutes, so far-apart bursts do not escalate', () => {
+      expect(triggerBurst()).toMatch(/warning 1\/3/);
+      vi.advanceTimersByTime(30_000);
+      expect(triggerBurst()).toMatch(/warning 2\/3/);
+      vi.advanceTimersByTime(60 * 60_000); // the default decay
+      expect(triggerBurst()).toMatch(/warning 1\/3/);
+    });
+
     it('does not affect other users', () => {
       triggerBurst('flooder');
       expect(limiter.checkMessage('bystander', 'bystander', 'hello')).toBeNull();

@@ -415,6 +415,13 @@ describe('/s3 command', () => {
       expect(bot.persistence.saveS3Config).not.toHaveBeenCalled();
     });
 
+    it('accepts a LAN http endpoint when the operator set allowPrivateS3Endpoints', async () => {
+      const bot = makeBot({ allowPrivateS3Endpoints: true });
+      const { interaction } = makeInteraction({ group: 'config', subcommand: 'set', strings: { ...base, endpoint: 'http://192.168.1.5:9000' } });
+      await s3Command.execute(interaction as never, bot as unknown as Bot);
+      expect(bot.persistence.saveS3Config).toHaveBeenCalledWith(expect.objectContaining({ endpoint: 'http://192.168.1.5:9000' }));
+    });
+
     it('saves the normalised prefix and folder', async () => {
       const bot = makeBot();
       const { interaction } = makeInteraction({

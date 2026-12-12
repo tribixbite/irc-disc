@@ -1,7 +1,8 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 // Record every command sent through the mocked S3 client
-const { sent, sendImpl } = vi.hoisted(() => ({
+const { sent, sendImpl, clientConfigs } = vi.hoisted(() => ({
+  clientConfigs: [] as Array<Record<string, unknown>>,
   sent: [] as Array<{ type: string; input: Record<string, unknown> }>,
   sendImpl: { current: async (_command: { type: string; input: Record<string, unknown> }): Promise<unknown> => Promise.resolve({}) },
 }));
@@ -14,6 +15,9 @@ vi.mock('@aws-sdk/client-s3', () => {
     };
   return {
     S3Client: class {
+      constructor(config: Record<string, unknown>) {
+        clientConfigs.push(config);
+      }
       async send(cmd: { type: string; input: Record<string, unknown> }) {
         sent.push(cmd);
         return sendImpl.current(cmd);
@@ -32,7 +36,9 @@ vi.mock('../lib/logger', () => ({
   logger: { info: vi.fn(), debug: vi.fn(), warn: vi.fn(), error: vi.fn() },
 }));
 
+import { Agent } from 'https';
 import { S3Uploader } from '../lib/s3-uploader';
+import { publicOnlyLookup } from '../lib/url-safety';
 
 /** HeadObject 404 for these full keys (rename targets must not exist); everything else succeeds. */
 const absent = (...keys: string[]) => async (cmd: { type: string; input: Record<string, unknown> }) =>
@@ -148,6 +154,16 @@ describe('S3Uploader behaviour', () => {
       expect(sent.map((c) => c.input.MaxKeys)).toEqual([1000, 500]);
       expect(result).toMatchObject({ scanned: 1500, complete: false, objects: [] });
     });
+  });
+
+  it('connects through the public-only lookup only when publicAddressesOnly is set', () => {
+    clientConfigs.length = 0;
+    new S3Uploader({ ...config, rateLimiter: null, endpoint: 'https://s3.example.com', publicAddressesOnly: true });
+    new S3Uploader({ ...config, rateLimiter: null, endpoint: 'http://minio:9000' });
+    const [guarded, open] = clientConfigs as Array<{ requestHandler?: { httpsAgent: InstanceType<typeof Agent> & { options: { lookup?: unknown } } } }>;
+    expect(guarded.requestHandler?.httpsAgent).toBeInstanceOf(Agent);
+    expect(guarded.requestHandler?.httpsAgent.options.lookup).toBe(publicOnlyLookup);
+    expect(open.requestHandler).toBeUndefined();
   });
 
   it('rejects invalid keys before contacting S3', async () => {

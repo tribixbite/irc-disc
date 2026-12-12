@@ -103,6 +103,17 @@ describe('Bot', async () => {
     expect(sendStub).toHaveBeenCalledWith(formatted);
   });
 
+  it('PMs a flooding IRC user once per penalty, not once per rejected line', async () => {
+    for (let i = 0; i < 15; i++) {
+      await bot.sendToDiscord('flooder', '#irc', `line ${i}`);
+    }
+    // Burst limit 5: five lines relayed, the 6th starts a cooldown, the rest are dropped
+    expect(sendStub).toHaveBeenCalledTimes(5);
+    const pms = sayMock.mock.calls.filter(([target]) => target === 'flooder');
+    expect(pms).toHaveLength(1);
+    expect(pms[0][1]).toMatch(/Rate limit exceeded \(warning 1\/3\)/);
+  });
+
   it('should lowercase channel names before sending to discord', async () => {
     const username = 'testuser';
     const text = 'test message';

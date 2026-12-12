@@ -20,6 +20,31 @@ export interface RateLimitConfig {
   // Cooldown periods
   spamCooldownMinutes: number; // How long to ignore user after spam detection (or a third rate-limit warning)
   rateLimitCooldownSeconds: number; // Cooldown after hitting rate limit; messages are rejected until it ends
+  /**
+   * Rate-limit warnings older than this are forgotten, so occasional bursts hours apart do
+   * not add up to a hard block (default 60).
+   */
+  warningDecayMinutes: number;
+}
+
+/**
+ * Why a message was rejected.
+ * - `warning`: a rate limit was hit; a cooldown of `rateLimitCooldownSeconds` starts
+ * - `blocked`: the third warning; a hard block of `spamCooldownMinutes` starts
+ * - `spam`: duplicate-message spam; a hard block of `spamCooldownMinutes` starts
+ * - `penalised`: sent during an active cooldown or block (no new penalty)
+ */
+export type RateLimitRejectionKind = 'warning' | 'blocked' | 'spam' | 'penalised';
+
+/** A rejected message: what happened, and the text to show the sender. */
+export interface RateLimitRejection {
+  kind: RateLimitRejectionKind;
+  message: string;
+  /**
+   * True only for the message that starts a penalty. Telling the sender about every message
+   * rejected during the penalty would make the bot flood a flooding user back.
+   */
+  notify: boolean;
 }
 
 /** One accepted message, kept for duplicate detection while it is inside the duplicate window. */
@@ -73,6 +98,7 @@ export class RateLimiter {
       burstWindow: 10 * 1000, // 10 seconds
       spamCooldownMinutes: 5,
       rateLimitCooldownSeconds: 30,
+      warningDecayMinutes: 60,
       ...config
     };
 
@@ -106,14 +132,11 @@ export class RateLimiter {
    *
    * Rejected messages are not recorded, so they do not count toward later limits.
    *
-   * The returned strings are matched by substring in Bot ('warning' -> usersWarned,
-   * 'blocked' -> usersBlocked, 'spam' -> spamDetected), so only the message that starts a
-   * penalty uses those words; rejections during a penalty avoid them.
-   * TODO: return a structured result instead of relying on the wording.
+   * Rate-limit warnings older than `warningDecayMinutes` are forgotten.
    *
-   * @returns null if the message is allowed, otherwise a reason to show the sender.
+   * @returns null if the message is allowed, otherwise why it was rejected.
    */
-  checkMessage(userId: string, username: string, messageContent: string): string | null {
+  check(userId: string, username: string, messageContent: string): RateLimitRejection | null {
     if (!this.config.enabled) return null;
     const now = Date.now();
     let user = this.userActivity.get(userId);
@@ -150,13 +173,19 @@ export class RateLimiter {
     // Enforce an active cooldown or block
     if (this.isPenalised(user, now)) {
       const remainingSeconds = Math.ceil((user.blockedUntil - now) / 1000);
-      return user.isBlocked
-        ? `Messages are paused for ${remainingSeconds} more seconds (rate-limit penalty).`
-        : `Rate-limit cooldown: please wait ${remainingSeconds} more seconds before sending another message.`;
+      return {
+        kind: 'penalised',
+        notify: false,
+        message: user.isBlocked
+          ? `Messages are paused for ${remainingSeconds} more seconds (rate-limit penalty).`
+          : `Rate-limit cooldown: please wait ${remainingSeconds} more seconds before sending another message.`,
+      };
     }
 
-    // TODO: warnings never decay short of a hard block; consider resetting warningCount
-    // when lastWarning is older than some period so infrequent bursts don't add up.
+    // Forget old warnings, so bursts far apart do not escalate to a hard block
+    if (user.warningCount > 0 && now - user.lastWarning >= this.config.warningDecayMinutes * 60_000) {
+      user.warningCount = 0;
+    }
 
     this.pruneHistory(user, now);
 
@@ -196,6 +225,14 @@ export class RateLimiter {
     return null; // Message allowed
   }
 
+  /**
+   * {@link check}, returning only the text for the sender.
+   * @returns null if the message is allowed, otherwise a reason to show the sender.
+   */
+  checkMessage(userId: string, username: string, messageContent: string): string | null {
+    return this.check(userId, username, messageContent)?.message ?? null;
+  }
+
   /** Drop message timestamps older than an hour and history entries outside the duplicate window. */
   private pruneHistory(user: UserActivity, now: number): void {
     const hourAgo = now - HOUR_MS;
@@ -212,7 +249,7 @@ export class RateLimiter {
   /**
    * Handle rate limit violation
    */
-  private handleRateLimit(user: UserActivity, reason: string): string {
+  private handleRateLimit(user: UserActivity, reason: string): RateLimitRejection {
     user.warningCount++;
     const now = Date.now();
     user.lastWarning = now;
@@ -224,18 +261,26 @@ export class RateLimiter {
       user.isBlocked = true;
       user.blockedUntil = now + (this.config.spamCooldownMinutes * 60 * 1000);
       logger.warn(`User ${user.username} (${user.userId}) blocked for ${this.config.spamCooldownMinutes} minutes due to repeated rate limit violations`);
-      return `User blocked for ${this.config.spamCooldownMinutes} minutes due to repeated rate limit violations`;
+      return {
+        kind: 'blocked',
+        notify: true,
+        message: `User blocked for ${this.config.spamCooldownMinutes} minutes due to repeated rate limit violations`,
+      };
     }
 
-    // Temporary cooldown: enforced at the top of checkMessage until blockedUntil
+    // Temporary cooldown: enforced at the top of check() until blockedUntil
     user.blockedUntil = now + (this.config.rateLimitCooldownSeconds * 1000);
-    return `Rate limit exceeded (warning ${user.warningCount}/${WARNINGS_BEFORE_BLOCK}): ${reason}. Please wait ${this.config.rateLimitCooldownSeconds} seconds before sending another message.`;
+    return {
+      kind: 'warning',
+      notify: true,
+      message: `Rate limit exceeded (warning ${user.warningCount}/${WARNINGS_BEFORE_BLOCK}): ${reason}. Please wait ${this.config.rateLimitCooldownSeconds} seconds before sending another message.`,
+    };
   }
 
   /**
    * Handle spam detection
    */
-  private handleSpam(user: UserActivity, reason: string): string {
+  private handleSpam(user: UserActivity, reason: string): RateLimitRejection {
     const now = Date.now();
 
     logger.warn(`Spam detected for ${user.username} (${user.userId}): ${reason}`);
@@ -246,7 +291,11 @@ export class RateLimiter {
     user.warningCount += 2; // Spam is more serious than rate limiting
     user.lastWarning = now;
 
-    return `Spam detected: ${reason}. User blocked for ${this.config.spamCooldownMinutes} minutes.`;
+    return {
+      kind: 'spam',
+      notify: true,
+      message: `Spam detected: ${reason}. User blocked for ${this.config.spamCooldownMinutes} minutes.`,
+    };
   }
 
   /**

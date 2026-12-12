@@ -1,5 +1,7 @@
 import { lookup } from 'dns/promises';
+import dns from 'dns';
 import { isIP } from 'net';
+import type { LookupFunction } from 'net';
 
 /**
  * Guards for URLs that a Discord user can make the bot connect to (currently the S3
@@ -119,14 +121,37 @@ function isBlockedHostname(hostname: string): boolean {
 }
 
 /**
+ * Parse an endpoint when the operator allows private endpoints (`allowPrivateS3Endpoints`):
+ * http or https, no embedded credentials, any host.
+ *
+ * @throws {UnsafeUrlError} with a user-presentable reason
+ */
+export function parseEndpointUrl(endpoint: string): URL {
+  let url: URL;
+  try {
+    url = new URL(endpoint.trim());
+  } catch {
+    throw new UnsafeUrlError('The endpoint is not a valid URL (expected e.g. https://s3.example.com).');
+  }
+  if (url.protocol !== 'https:' && url.protocol !== 'http:') {
+    throw new UnsafeUrlError('The endpoint must use https:// or http://.');
+  }
+  if (url.username || url.password) {
+    throw new UnsafeUrlError('The endpoint must not contain credentials.');
+  }
+  if (!url.hostname) throw new UnsafeUrlError('The endpoint has no host.');
+  return url;
+}
+
+/**
  * Validate an S3-compatible endpoint URL supplied by a Discord user.
  *
  * Requires an `https:` URL without embedded credentials whose host is a public name or
  * address. Names are resolved now and every resolved address must be public.
  *
- * NOTE: this is a check at configuration time only. It does not prevent DNS rebinding:
- * the name can later be re-pointed at a private address and the AWS SDK will resolve it
- * again per connection. Pinning the resolved address would require a custom HTTP agent.
+ * This is the check at configuration time. The name could later be re-pointed at a private
+ * address (DNS rebinding), so the uploader also connects through {@link publicOnlyLookup},
+ * which checks the addresses each connection actually uses.
  *
  * @returns the parsed URL
  * @throws {UnsafeUrlError} with a user-presentable reason
@@ -174,3 +199,42 @@ export async function assertSafeEndpoint(endpoint: string, resolve: HostResolver
   }
   return url;
 }
+
+/**
+ * `lookup` for an HTTP(S) agent that refuses to connect to non-public addresses: the
+ * connection-time half of {@link assertSafeEndpoint}, so re-pointing a name at a private
+ * address after it was configured (DNS rebinding) fails instead of reaching it.
+ *
+ * Every address the system resolver returns must be public, whether the caller asked for
+ * one address or all of them (Node's happy-eyeballs connect asks for all).
+ *
+ * @param resolve the underlying lookup (injectable for tests)
+ */
+export function createPublicOnlyLookup(resolve: typeof dns.lookup = dns.lookup): LookupFunction {
+  return (hostname, options, callback) => {
+    resolve(hostname, { ...options, all: true }, (error, addresses) => {
+      if (error) {
+        callback(error, '', 0);
+        return;
+      }
+      const list = addresses;
+      const refused = list.find((entry) => isPrivateAddress(entry.address));
+      if (refused || list.length === 0) {
+        const err: NodeJS.ErrnoException = new UnsafeUrlError(
+          `Refusing to connect to ${hostname}: it resolves to a private, loopback or link-local address.`,
+        );
+        err.code = 'EPRIVATEADDRESS';
+        callback(err, '', 0);
+        return;
+      }
+      if (options.all) {
+        callback(null, list);
+      } else {
+        callback(null, list[0].address, list[0].family);
+      }
+    });
+  };
+}
+
+/** {@link createPublicOnlyLookup} over the system resolver. */
+export const publicOnlyLookup: LookupFunction = createPublicOnlyLookup();

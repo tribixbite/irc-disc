@@ -45,7 +45,7 @@ import { S3Uploader, S3Config } from './s3-uploader';
 import { MentionDetector, MentionConfig } from './mention-detector';
 import { StatusNotificationManager } from './status-notifications';
 import { IRCUserManager } from './irc-user-manager';
-import { RateLimiter, RateLimitConfig } from './rate-limiter';
+import { RateLimiter, RateLimitConfig, RateLimitRejection } from './rate-limiter';
 import { S3KeyStore, keyFilePathFor } from './s3-key-store';
 
 /** Database file used when neither the dbPath option nor IRC_DISC_DB_PATH is set. */
@@ -174,6 +174,8 @@ class Bot {
   ircNickColor;
   ircNickColors;
   parallelPingFix;
+  /** `allowPrivateS3Endpoints`: per-guild S3 endpoints may be http:// or private addresses. */
+  allowPrivateS3Endpoints: boolean;
   channels;
   ircStatusNotices;
   announceSelfJoin;
@@ -288,6 +290,7 @@ class Bot {
     this.ircNickColor = options.ircNickColor !== false; // default to true
     this.ircNickColors = options.ircNickColors || DEFAULT_NICK_COLORS;
     this.parallelPingFix = options.parallelPingFix === true; // default: false
+    this.allowPrivateS3Endpoints = options.allowPrivateS3Endpoints === true; // default: false
     this.channels = Object.values(
       options.channelMapping as Record<string, string>,
     );
@@ -1557,6 +1560,20 @@ class Bot {
     );
   }
 
+  /** Log a rejected message and count it in the metrics by what kind of rejection it was. */
+  private recordRateLimitRejection(who: string, rejection: RateLimitRejection): void {
+    // Penalty starts are warnings; rejections during a penalty are routine (debug)
+    if (rejection.notify) {
+      logger.warn(`Message from ${who} blocked by rate limiter: ${rejection.message}`);
+    } else {
+      logger.debug(`Message from ${who} rejected during rate-limit penalty: ${rejection.message}`);
+    }
+    this.metrics.recordMessageBlocked();
+    if (rejection.kind === 'warning') this.metrics.recordUserWarned();
+    if (rejection.kind === 'blocked' || rejection.kind === 'spam') this.metrics.recordUserBlocked();
+    if (rejection.kind === 'spam') this.metrics.recordSpamDetected();
+  }
+
   async sendToIRC(message: discord.Message) {
     const { author } = message;
     // Ignore messages sent by the bot itself:
@@ -1596,30 +1613,18 @@ class Bot {
 
     const messageContent = this.parseText(message);
 
-    const rateLimitResult = this.rateLimiter.checkMessage(
-      author.id,
-      author.username,
-      messageContent
-    );
-    if (rateLimitResult) {
-      logger.warn(`Message from ${author.username} (${author.id}) blocked by rate limiter: ${rateLimitResult}`);
+    const rejection = this.rateLimiter.check(author.id, author.username, messageContent);
+    if (rejection) {
+      this.recordRateLimitRejection(`${author.username} (${author.id})`, rejection);
 
-      this.metrics.recordMessageBlocked();
-      if (rateLimitResult.includes('warning')) {
-        this.metrics.recordUserWarned();
-      } else if (rateLimitResult.includes('blocked')) {
-        this.metrics.recordUserBlocked();
-      }
-      if (rateLimitResult.includes('spam')) {
-        this.metrics.recordSpamDetected();
-      }
-
-      // Tell the user why their message did not go through
-      try {
-        const warningMessage = `⚠️ **Rate Limit Warning**\n\n${rateLimitResult}\n\nPlease slow down your message sending rate.`;
-        await author.send(warningMessage);
-      } catch (error) {
-        logger.debug(`Could not send rate limit warning DM to ${author.username}:`, error);
+      // Tell the user once, when the penalty starts (not for every message during it)
+      if (rejection.notify) {
+        try {
+          const warningMessage = `⚠️ **Rate Limit Warning**\n\n${rejection.message}\n\nPlease slow down your message sending rate.`;
+          await author.send(warningMessage);
+        } catch (error) {
+          logger.debug(`Could not send rate limit warning DM to ${author.username}:`, error);
+        }
       }
 
       return;
@@ -1867,33 +1872,21 @@ class Bot {
     }
 
     // Check rate limiting for IRC users
-    const rateLimitResult = this.rateLimiter.checkMessage(
-      `irc:${author}`, // Use IRC nickname with prefix to distinguish from Discord IDs
-      author,
-      text
-    );
-    
-    if (rateLimitResult) {
-      logger.warn(`Message from IRC user ${author} blocked by rate limiter: ${rateLimitResult}`);
-      
-      // Record blocked message metrics
-      this.metrics.recordMessageBlocked();
-      if (rateLimitResult.includes('warning')) {
-        this.metrics.recordUserWarned();
-      } else if (rateLimitResult.includes('blocked')) {
-        this.metrics.recordUserBlocked();
+    // IRC nicks get a prefix so they cannot collide with Discord user ids
+    const rejection = this.rateLimiter.check(`irc:${author}`, author, text);
+    if (rejection) {
+      this.recordRateLimitRejection(`IRC user ${author}`, rejection);
+
+      // One PM when the penalty starts. Answering every rejected line would make the bot
+      // flood a flooding IRC user back (and risk the bot's own flood limits).
+      if (rejection.notify) {
+        try {
+          this.ircClient.say(author, `⚠️ Rate Limit Warning: ${rejection.message}. Please slow down your message sending rate.`);
+        } catch (error) {
+          logger.debug(`Could not send rate limit warning PM to ${author}:`, error);
+        }
       }
-      if (rateLimitResult.includes('spam')) {
-        this.metrics.recordSpamDetected();
-      }
-      
-      // Send warning to IRC user via private message
-      try {
-        this.ircClient.say(author, `⚠️ Rate Limit Warning: ${rateLimitResult}. Please slow down your message sending rate.`);
-      } catch (error) {
-        logger.debug(`Could not send rate limit warning PM to ${author}:`, error);
-      }
-      
+
       return; // Block the message
     }
 

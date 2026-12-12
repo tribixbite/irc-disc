@@ -13,7 +13,9 @@ import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import { logger } from './logger';
 import { S3RateLimiter, S3RateLimitConfig, createDefaultS3RateLimiter } from './s3-rate-limiter';
 import crypto from 'crypto';
+import https from 'https';
 import path from 'path';
+import { publicOnlyLookup } from './url-safety';
 import { S3_MAX_KEY_BYTES, joinKeyPrefix, normalizeKeyPrefix, normalizeS3Key, stripKeyPrefix } from './s3-keys';
 
 /**
@@ -85,6 +87,12 @@ export interface S3Config {
   rateLimiter?: S3RateLimiter | null;
   /** Accept `.html`/`.htm` uploads and renames (per-guild opt-in; see HTML_UPLOAD_EXTENSIONS). */
   allowHtml?: boolean;
+  /**
+   * Connect only to public addresses, checked on every connection (see publicOnlyLookup).
+   * Set for endpoints a Discord admin chose, so a name re-pointed at a private address
+   * after `/s3 config set` (DNS rebinding) is refused.
+   */
+  publicAddressesOnly?: boolean;
 }
 
 export interface UploadResult {
@@ -153,6 +161,11 @@ export class S3Uploader {
       },
       endpoint: this.config.endpoint,
       forcePathStyle: this.config.forcePathStyle || false,
+      // The SDK builds its NodeHttpHandler from these options. Endpoints are https here
+      // (assertSafeEndpoint), so only the https agent needs the lookup.
+      ...(this.config.publicAddressesOnly
+        ? { requestHandler: { httpsAgent: new https.Agent({ keepAlive: true, lookup: publicOnlyLookup }) } }
+        : {}),
     });
 
     // Initialize Rate Limiter

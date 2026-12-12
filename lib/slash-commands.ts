@@ -20,7 +20,7 @@ import { IRCChannelUser, IRCChannelListItem, IRCUserInfo } from './irc-user-mana
 import { createDefaultS3RateLimiter } from './s3-rate-limiter';
 import { normalizeKeyPrefix, normalizeS3Key } from './s3-keys';
 import { S3ListSessionStore, parseS3ListCustomId, s3ListNextCustomId } from './s3-list-sessions';
-import { assertSafeEndpoint } from './url-safety';
+import { assertSafeEndpoint, parseEndpointUrl } from './url-safety';
 
 // Global S3 upload rate limiter (5 uploads per 10 minutes per user)
 const s3RateLimiter = createDefaultS3RateLimiter();
@@ -1165,9 +1165,13 @@ export const recoveryCommand: SlashCommand = {
   }
 };
 
-/** S3 uploader for a guild's stored configuration (slash commands enforce rate limits). */
-function createGuildUploader(config: S3Config): S3Uploader {
+/**
+ * S3 uploader for a guild's stored configuration (slash commands enforce rate limits).
+ * Connections go to public addresses only unless the operator set allowPrivateS3Endpoints.
+ */
+function createGuildUploader(config: S3Config, bot: Bot): S3Uploader {
   return new S3Uploader({
+    publicAddressesOnly: !bot.allowPrivateS3Endpoints,
     rateLimiter: null,
     region: config.region,
     bucket: config.bucket,
@@ -1321,9 +1325,11 @@ async function handleS3ConfigCommands(interaction: CommandInteraction, bot: Bot,
       let keyPrefix: string | undefined;
       let defaultFolder: string | undefined;
       try {
-        // https only, and not loopback/private/link-local (SSRF). Config-time check only;
-        // see assertSafeEndpoint about DNS rebinding.
-        endpoint = rawEndpoint ? (await assertSafeEndpoint(rawEndpoint)).toString().replace(/\/$/, '') : undefined;
+        // https only, and not loopback/private/link-local (SSRF), unless the operator allows
+        // private endpoints. Connections are checked again (createGuildUploader).
+        const parseEndpoint = async (raw: string): Promise<URL> =>
+          bot.allowPrivateS3Endpoints ? parseEndpointUrl(raw) : assertSafeEndpoint(raw);
+        endpoint = rawEndpoint ? (await parseEndpoint(rawEndpoint)).toString().replace(/\/$/, '') : undefined;
         keyPrefix = normalizeKeyPrefix(rawKeyPrefix);
         defaultFolder = rawDefaultFolder ? normalizeS3Key(rawDefaultFolder, { label: 'default folder' }) : undefined;
       } catch (error) {
@@ -1341,7 +1347,7 @@ async function handleS3ConfigCommands(interaction: CommandInteraction, bot: Bot,
         if (!bot.persistence) throw new Error('Database not available');
         await bot.persistence.saveS3Config(s3Config);
 
-        const testResult = await createGuildUploader(s3Config).testConnection();
+        const testResult = await createGuildUploader(s3Config, bot).testConnection();
 
         // Build response message
         let responseMessage = '';
@@ -1406,7 +1412,7 @@ async function handleS3ConfigCommands(interaction: CommandInteraction, bot: Bot,
       const config = await bot.persistence.getS3Config(guildId);
       if (!config) { await interaction.editReply({ content: '❌ Use `/s3 config set` first.' }); return; }
 
-      const result = await createGuildUploader(config).testConnection();
+      const result = await createGuildUploader(config, bot).testConnection();
       await interaction.editReply({ content: result.success ? '✅ **Test Successful**' : `❌ **Test Failed**\n\n${result.error}` });
       break;
     }
@@ -1427,7 +1433,7 @@ async function handleS3FilesCommands(interaction: CommandInteraction, bot: Bot, 
   const config = await bot.persistence.getS3Config(guildId);
   if (!config) { await interaction.editReply({ content: '❌ **Not Configured**\n\nUse `/s3 config set` first.' }); return; }
 
-  const uploader = createGuildUploader(config);
+  const uploader = createGuildUploader(config, bot);
 
   switch (subcommand) {
     case 'upload': {
@@ -1769,7 +1775,7 @@ async function handleS3ShareCommand(interaction: CommandInteraction, bot: Bot): 
   }
 
   try {
-    const uploader = createGuildUploader(config);
+    const uploader = createGuildUploader(config, bot);
     const filename = customName || attachment.name || 'file';
 
     // Validate name/folder/type and probe for an existing object before downloading
@@ -3845,7 +3851,7 @@ async function handleS3ListPagination(interaction: ButtonInteraction, bot: Bot):
       return;
     }
 
-    const result = await createGuildUploader(config).listObjects(session.prefix, session.continuationToken);
+    const result = await createGuildUploader(config, bot).listObjects(session.prefix, session.continuationToken);
     if (result.objects.length === 0) {
       await interaction.editReply({ content: '📁 **No more files found**', embeds: [], components: [] });
       return;

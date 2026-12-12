@@ -89,10 +89,9 @@ const statusNotificationSchema = z.object({
 // `endpoint` is only needed for S3-compatible services; AWS S3 itself needs none.
 const s3Schema = z.object({
   enabled: z.boolean().default(false),
-  endpoint: z.string().url().refine(
-    isLikelySafeUrl,
-    { message: 'S3 endpoint must be a public URL (not localhost or private IP)' }
-  ).optional(),
+  // The operator's own endpoint may be a LAN/self-hosted server (e.g. http://minio:9000);
+  // only endpoints set from Discord (/s3 config set) are limited to public addresses.
+  endpoint: z.string().url().optional(),
   bucket: z.string().min(1),
   accessKeyId: z.string().min(1),
   secretAccessKey: z.string().min(1),
@@ -113,7 +112,8 @@ const rateLimitingFields = {
   burstLimit: z.number().int().positive().default(5),
   burstWindow: z.number().int().positive().default(10000),
   spamCooldownMinutes: z.number().int().positive().default(5),
-  rateLimitCooldownSeconds: z.number().int().positive().default(30)
+  rateLimitCooldownSeconds: z.number().int().positive().default(30),
+  warningDecayMinutes: z.number().int().positive().default(60)
 };
 const rateLimitingSchema = z.object(rateLimitingFields).optional();
 
@@ -206,6 +206,12 @@ export const configSchema = z.object({
   pmThreadCacheSize: z.number().int().positive().optional(),
   /** Set false to never send NickServ GHOST when the configured nick is taken */
   nickServGhost: z.boolean().optional(),
+  /**
+   * Let `/s3 config set` accept http:// and private-network endpoints (self-hosted MinIO).
+   * This lets every bridged guild's Discord admins make the bot connect to hosts on its
+   * own network; enable only when they are trusted with that.
+   */
+  allowPrivateS3Endpoints: z.boolean().optional(),
 
   // Older key names, still honoured by the bot
   rateLimitConfig: z.object(rateLimitingFields).partial().optional(),
