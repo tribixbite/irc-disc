@@ -1,5 +1,17 @@
+import crypto from 'crypto';
 import { logger } from './logger';
 import type { IPersistence } from './persistence-types';
+
+/**
+ * Stored form of a unique-user id: the first 16 hex chars (64 bits) of its SHA-256, so the
+ * persisted sets hold no Discord ids or IRC nicks. Collisions are negligible at the cap.
+ */
+export function uniqueUserKey(id: string): string {
+  return crypto.createHash('sha256').update(id).digest('hex').substring(0, 16);
+}
+
+/** bot_metrics keys of the persisted unique-user sets (JSON arrays of uniqueUserKey values). */
+const UNIQUE_SET_KEYS = { discord: 'unique_discord_user_keys', irc: 'unique_irc_user_keys' } as const;
 
 /**
  * Default cap on per-user metric entries (distinct users counted per platform, and users with
@@ -229,7 +241,7 @@ export class MetricsCollector {
    */
   recordDiscordToIRC(userId: string, channel: string, latencyMs?: number): void {
     this.metrics.messagesDiscordToIRC++;
-    this.metrics.uniqueDiscordUsers.add(userId);
+    this.metrics.uniqueDiscordUsers.add(uniqueUserKey(userId));
     this.incrementChannelActivity(channel);
     this.incrementUserActivity(userId);
     this.addToRecentMessages();
@@ -244,7 +256,7 @@ export class MetricsCollector {
    */
   recordIRCToDiscord(username: string, channel: string, latencyMs?: number): void {
     this.metrics.messagesIRCToDiscord++;
-    this.metrics.uniqueIRCUsers.add(username);
+    this.metrics.uniqueIRCUsers.add(uniqueUserKey(username));
     this.incrementChannelActivity(channel);
     this.incrementUserActivity(`irc:${username}`);
     this.addToRecentMessages();
@@ -630,11 +642,16 @@ discord_irc_last_activity_seconds ${this.getTimeSinceIRCActivity() / 1000}
     if (!this.persistence) return;
     
     try {
-      // Only scalar counters are persisted (one bot_metrics row each); the per-user sets and
-      // count maps stay in memory, so the stored form cannot grow with the number of nicks.
+      // Scalar counters are one bot_metrics row each. The unique-user sets are saved as
+      // hashed keys (no ids or nicks), bounded by maxTrackedUsers, so the stored form cannot
+      // grow with the number of nicks; per-user/per-channel count maps stay in memory.
       await this.persistence.saveMetric('total_messages', (this.metrics.messagesDiscordToIRC + this.metrics.messagesIRCToDiscord).toString());
+      await this.persistence.saveMetric('messages_discord_to_irc', this.metrics.messagesDiscordToIRC.toString());
+      await this.persistence.saveMetric('messages_irc_to_discord', this.metrics.messagesIRCToDiscord.toString());
       await this.persistence.saveMetric('unique_discord_users', this.metrics.uniqueDiscordUsers.size.toString());
       await this.persistence.saveMetric('unique_irc_users', this.metrics.uniqueIRCUsers.size.toString());
+      await this.persistence.saveMetric(UNIQUE_SET_KEYS.discord, JSON.stringify([...this.metrics.uniqueDiscordUsers]));
+      await this.persistence.saveMetric(UNIQUE_SET_KEYS.irc, JSON.stringify([...this.metrics.uniqueIRCUsers]));
       await this.persistence.saveMetric('commands_processed', this.metrics.commandsProcessed.toString());
       await this.persistence.saveMetric('errors_total', this.metrics.errorCount.toString());
       await this.persistence.saveMetric('uptime_start', this.metrics.uptimeStart.toString());
@@ -660,12 +677,21 @@ discord_irc_last_activity_seconds ${this.getTimeSinceIRCActivity() / 1000}
       const pmThreads = await this.persistence.getMetric('pm_threads_created');
       const blocked = await this.persistence.getMetric('messages_blocked');
       
-      if (totalMessages) {
-        // Estimate split between Discord->IRC and IRC->Discord (roughly 50/50)
+      const toIRC = await this.persistence.getMetric('messages_discord_to_irc');
+      const toDiscord = await this.persistence.getMetric('messages_irc_to_discord');
+      if (toIRC && toDiscord) {
+        this.metrics.messagesDiscordToIRC = parseInt(toIRC);
+        this.metrics.messagesIRCToDiscord = parseInt(toDiscord);
+      } else if (totalMessages) {
+        // Saved by an older version (total only): split it evenly
         const total = parseInt(totalMessages);
         this.metrics.messagesDiscordToIRC = Math.floor(total / 2);
         this.metrics.messagesIRCToDiscord = total - this.metrics.messagesDiscordToIRC;
       }
+
+      // Unique users seen before the restart; counted again only if new
+      await this.restoreUniqueSet(UNIQUE_SET_KEYS.discord, this.metrics.uniqueDiscordUsers);
+      await this.restoreUniqueSet(UNIQUE_SET_KEYS.irc, this.metrics.uniqueIRCUsers);
       
       if (commands) this.metrics.commandsProcessed = parseInt(commands);
       if (errors) this.metrics.errorCount = parseInt(errors);
@@ -679,6 +705,24 @@ discord_irc_last_activity_seconds ${this.getTimeSinceIRCActivity() / 1000}
     }
   }
   
+  /**
+   * Merge a persisted unique-user set into `target`. Older versions stored only the count,
+   * which cannot be merged without double-counting, so those start from the live set.
+   */
+  private async restoreUniqueSet(key: string, target: CappedSet): Promise<void> {
+    const stored = await this.persistence?.getMetric(key);
+    if (!stored) return;
+    try {
+      const parsed: unknown = JSON.parse(stored);
+      if (!Array.isArray(parsed)) throw new Error('not an array');
+      for (const member of parsed) {
+        if (typeof member === 'string') target.add(member);
+      }
+    } catch (error) {
+      logger.warn(`Ignoring malformed ${key} metric:`, error);
+    }
+  }
+
   /**
    * Cleanup when shutting down
    */

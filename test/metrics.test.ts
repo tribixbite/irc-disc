@@ -252,7 +252,7 @@ describe('MetricsCollector bounds (attacker-chosen IRC nicks)', () => {
     metrics = new MetricsCollector(null);
   });
 
-  it('persists only scalar counters and restores from previously saved rows', async () => {
+  it('persists bounded counters and restores from previously saved rows', async () => {
     const store = new Map<string, string>([
       // Rows as written by earlier versions
       ['total_messages', '11'],
@@ -276,10 +276,50 @@ describe('MetricsCollector bounds (attacker-chosen IRC nicks)', () => {
 
     expect(store.get('unique_irc_users')).toBe('3');
     expect(store.get('total_messages')).toBe('31');
-    for (const value of store.values()) {
+    for (const [key, value] of store) {
+      if (key.endsWith('_user_keys')) continue;
       expect(value).toMatch(/^\d+$/);
     }
+    // The unique-user set is stored capped and hashed: no nicks
+    const keys = JSON.parse(store.get('unique_irc_user_keys')!) as string[];
+    expect(keys).toHaveLength(3);
+    for (const key of keys) expect(key).toMatch(/^[0-9a-f]{16}$/);
+    expect(store.get('unique_irc_user_keys')).not.toContain('nick');
     metrics = new MetricsCollector(null);
+  });
+
+  it('keeps unique-user counts and message directions across a restart', async () => {
+    const store = new Map<string, string>();
+    const persistence = {
+      saveMetric: vi.fn((key: string, value: string) => { store.set(key, value); }),
+      getMetric: vi.fn((key: string) => store.get(key) ?? null),
+    } as unknown as PersistenceService;
+    const flush = async () => {
+      await new Promise(resolve => setImmediate(resolve));
+      await new Promise(resolve => setImmediate(resolve));
+    };
+
+    const first = new MetricsCollector(persistence);
+    await first.load();
+    first.recordIRCToDiscord('alice', '#c');
+    first.recordIRCToDiscord('bob', '#c');
+    first.recordDiscordToIRC('111', '#c');
+    first.destroy();
+    await flush();
+
+    const second = new MetricsCollector(persistence);
+    await second.load();
+    // A returning user is not counted twice; a new one is added
+    second.recordIRCToDiscord('alice', '#c');
+    second.recordIRCToDiscord('carol', '#c');
+    const detailed = second.getDetailedMetrics();
+    expect(detailed.uniqueIRCUsers.size).toBe(3);
+    expect(detailed.uniqueDiscordUsers.size).toBe(1);
+    expect(detailed.messagesIRCToDiscord).toBe(4);
+    expect(detailed.messagesDiscordToIRC).toBe(1);
+    second.destroy();
+    await flush();
+    expect(store.get('unique_irc_users')).toBe('3');
   });
 });
 

@@ -57,7 +57,9 @@
 - **Graceful error recovery** with automatic reconnection
 - **Persistent state management** with configurable backends
 - **Status notifications** with dedicated channels
-- **Mention detection** with anti-self-ping protection
+- **Mention detection** with anti-self-ping protection: `name: hi` / `name, hi` at the start
+  of a line, `@name` anywhere (not inside a word, so `user@name.example` is left alone), and
+  bare names mid-message as configured
 
 ### 🎨 **User Experience**
 - **Rich Discord slash commands** for all IRC operations
@@ -264,7 +266,7 @@ The bridge maintains comprehensive user information:
 | `metrics.port` | Metrics server port (default: 3001) |
 | `metrics.host` | Bind address (default: `127.0.0.1`; use `0.0.0.0` to expose it) |
 | `metrics.token` | Require `Authorization: Bearer <token>` on all endpoints except `/health` (or `METRICS_TOKEN`) |
-| `metrics.maxTrackedUsers` | Cap on distinct users and per-user/per-channel counters kept (default 10000); unique-user counts read as "at least N" once reached |
+| `metrics.maxTrackedUsers` | Cap on distinct users and per-user/per-channel counters kept (default 10000); unique-user counts read as "at least N" once reached. Unique users are saved as truncated SHA-256 hashes of their ids/nicks, so the counts survive restarts without storing names |
 | `recovery.maxRetries` | IRC reconnection attempts before circuit breaker trips |
 | `recovery.baseDelay` | Initial reconnect backoff in ms (doubles per attempt up to `maxDelay`) |
 | `rateLimiting.enabled` | Set `false` to disable Discord→IRC rate limiting and spam detection |

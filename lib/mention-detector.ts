@@ -6,7 +6,12 @@ export interface MentionConfig {
   caseSensitive: boolean;
   requireWordBoundary: boolean;
   allowPartialMatches: boolean;
-  excludePrefixes: string[];  // e.g., ["@", ":", "/"]
+  /**
+   * e.g. ["@", ":", "/"]. `@name` at the start of the message or after whitespace is an
+   * explicit mention and always counts; the `@` prefix only excludes names inside other
+   * words, such as `user@name.example`.
+   */
+  excludePrefixes: string[];
   /**
    * e.g. [":", ",", ".", "!"]. Not applied to IRC addressing (`name: hi` / `name, hi` at
    * the start of a message), which always mentions.
@@ -39,6 +44,11 @@ interface CompiledName {
    * Group 1 keeps any leading whitespace.
    */
   address: RegExp;
+  /**
+   * Explicit `@name` at the start or after whitespace, followed by the end, whitespace or
+   * punctuation (so `@al` does not match `@alice`). Group 1 keeps the leading whitespace.
+   */
+  at: RegExp;
 }
 
 /** Upper bound on cached compiled names; the cache is reset when it is exceeded. */
@@ -185,6 +195,16 @@ export class MentionDetector {
       };
     }
 
+    // `@name`: how IRC users usually mean "ping". The `@` is replaced by the mention.
+    const at = compiled.at.exec(text);
+    if (at) {
+      const start = at.index + at[1].length;
+      return {
+        found: true,
+        text: `${text.substring(0, start)}${member.toString()}${text.substring(at.index + at[0].length)}`,
+      };
+    }
+
     // Check if we find the pattern and it's not excluded by prefix/suffix rules
     for (const match of text.matchAll(compiled.scan)) {
       const matchStart = match.index ?? 0;
@@ -251,6 +271,7 @@ export class MentionDetector {
       needle: this.normalise(name),
       scan: new RegExp(pattern, `g${flags}`),
       address: new RegExp(`^(\\s*)${escaped}[:,](?=\\s|$)`, flags),
+      at: new RegExp(`(^|\\s)@${escaped}(?=$|\\s|[.,!?;:)'"\\]])`, flags),
     };
 
     if (this.compiled.size >= MAX_COMPILED_NAMES) this.compiled.clear();

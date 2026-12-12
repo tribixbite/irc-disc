@@ -79,20 +79,16 @@ history of this file (`git log -p WORKING.md`).
       (`overwrite:true` keeps their URLs).
 - [ ] Not verified by hand in Discord: allow_html, search, overwrite, the expired-delete
       reply (handler-level tests only).
-- [ ] Rate-limit rejections: bot.ts replies (DM / IRC PM) to every rejected message, so a
-      flooding IRC user makes the bot flood back. Reply once per penalty instead. bot.ts
-      also classifies rejections by substring of the reason text (TODO in rate-limiter.ts:
-      return a structured result). Warnings never decay short of a hard block.
-- [ ] S3: endpoint safety is checked at `/s3 config set` only (no DNS pinning, so
-      rebinding is possible); consider a
-      config opt-in for LAN/http endpoints (self-hosted MinIO) via the command.
-- [ ] Remaining slash handlers not on the shared `runCommand` wrapper (TODO in
-      slash-commands.ts lists them).
-- [ ] Metrics unique-user counts restart from 0 and the next save overwrites the stored
-      value (pre-existing).
-- [ ] CI does not install bun, so the bun-backend parity test in test/persistence.test.ts
-      is skipped there (it runs locally when bun is present).
-- [ ] `@nick` from IRC never becomes a mention (`@` is in the default exclude prefixes).
+- [x] 2026-12-12 (1.6.0): rate-limit replies once per penalty + structured result + warning
+      decay; S3 per-connection public-address check (DNS rebinding) + operator
+      `allowPrivateS3Endpoints`; all slash handlers on `runCommand` (requireIRC, withTimeout;
+      admin message now lowercase "administrator"); hashed unique-user sets persisted;
+      CI installs bun (REQUIRE_BUN); `@nick` mentions.
+- [ ] `/irc-command raw` blocks any line merely containing "QUIT" (e.g. `PRIVMSG #c :quitting`)
+      while `raw` can send commands the `send` blocklist refuses (e.g. OPER). Admin-only;
+      decide on an allow-list for `raw`.
+- [ ] `/irc-lists` never shows the lists (sends MODE, says to read IRC logs); TODO in code
+      names the numerics to collect.
 
 ### P3
 - [ ] discord.js v13 is unsupported (API v9 still available as of 2026-12). v14 migration

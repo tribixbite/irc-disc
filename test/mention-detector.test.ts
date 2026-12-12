@@ -67,6 +67,32 @@ describe('MentionDetector', () => {
     });
   });
 
+  describe('@name', () => {
+    it.each([
+      ['@alice hi', '<@1> hi'],
+      ['hey @alice, you there?', 'hey <@1>, you there?'],
+      ['thanks @ALICE!', 'thanks <@1>!'],
+      ['@alice: hi', '<@1>: hi'],
+      ['(cc @Bobby)', '(cc <@2>)'],
+    ])('mentions %j', (text, expected) => {
+      const result = detect(new MentionDetector(), text);
+      expect(result.textWithMentions).toBe(expected);
+      expect(result.mentionedUsers).toHaveLength(1);
+    });
+
+    it('does not treat email addresses or longer names as an @mention', () => {
+      const detector = new MentionDetector();
+      expect(detect(detector, 'mail jo@alice.example').textWithMentions).toBe('mail jo@alice.example');
+      // @alice is alice, not al
+      expect(detect(detector, '@alice hi').mentionedUsers.map((m) => m.id)).toEqual(['1']);
+      expect(detect(detector, '@alicex hi').mentionedUsers).toHaveLength(0);
+    });
+
+    it('does not let the author @mention themselves', () => {
+      expect(detect(new MentionDetector(), '@alice hi', 'alice').textWithMentions).toBe('@alice hi');
+    });
+  });
+
   describe('mid-message matching (unchanged behaviour)', () => {
     it('mentions a whole word and only its first occurrence', () => {
       expect(detect(new MentionDetector(), 'ping alice and alice').textWithMentions)

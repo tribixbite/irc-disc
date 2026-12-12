@@ -546,6 +546,12 @@ describe('Bot', async () => {
     expect(bot.parseText(message)).toEqual(':in_love:');
   });
 
+  it('should convert @username mentions from IRC', async () => {
+    const testUser = addUser({ username: 'testuser', id: '123' });
+    await bot.sendToDiscord('ircuser', '#irc', 'hey @testuser, hello!');
+    expect(sendStub).toHaveBeenCalledWith(`**<ircuser>** hey <@${testUser.id}>, hello!`);
+  });
+
   it('should convert user colon-initial mentions from IRC', async () => {
     const testUser = addUser({ username: 'testuser', id: '123' });
 

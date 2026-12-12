@@ -128,6 +128,12 @@ describe('persistence backends', () => {
   });
 
   const env = bunEnv();
+  // CI installs bun and sets REQUIRE_BUN, so a missing or broken bun fails there instead of
+  // silently skipping the parity test below
+  it.runIf(process.env.REQUIRE_BUN === '1')('has a working bun when REQUIRE_BUN is set', () => {
+    expect(env).not.toBeNull();
+  });
+
   it.skipIf(!env)('bun backend behaves identically and writes the same schema', () => {
     const bunDir = path.join(tmp, 'bun');
     fs.mkdirSync(bunDir);

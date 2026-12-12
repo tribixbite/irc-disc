@@ -7,6 +7,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `allowPrivateS3Endpoints` (bot config): lets `/s3 config set` accept `http://` and
+  private-network endpoints such as a self-hosted MinIO.
+- `rateLimiting.warningDecayMinutes` (default 60): rate-limit warnings older than this are
+  forgotten, so bursts hours apart no longer add up to a hard block.
+- `@name` from IRC now mentions the Discord user (start of message or after a space;
+  `user@name.example` is still left alone).
+
+### Changed
+- Rate-limited senders are told once, when a penalty starts. Before, the bot replied to
+  every rejected message (a DM on Discord, a PM on IRC), so a flooding IRC user made the
+  bot flood back. Metrics count rejections by kind (`RateLimiter.check()` returns a
+  structured result) instead of matching words in the message.
+- The bot config's own `s3.endpoint` is no longer limited to public addresses (the operator
+  controls it; the README already said a LAN MinIO belongs there).
+- CI installs bun and requires the bun-backend parity test to run (it was skipped there).
+- Every slash command now goes through one wrapper (admin check, IRC-connection check,
+  early acknowledgement, one error path). `/irc-status-notifications` acknowledges before
+  its `test` posts to Discord; `/irc-who` and `/irc-channels list` no longer leave a 30 s
+  timer running after a fast answer. A failure after `/pm` or `/irc-channels` already
+  answered arrives as a separate ephemeral message instead of replacing the answer.
+
+### Fixed
+- Unique Discord/IRC user counts restarted from 0 on every restart, and the next save
+  overwrote the stored count. The sets are now saved (as hashed ids, capped by
+  `metrics.maxTrackedUsers`) and merged on start. Message counts per direction are saved
+  separately instead of splitting the total in half on load.
+
+### Security
+- Per-guild S3 endpoints are checked on every connection, not only at `/s3 config set`: the
+  uploader's HTTPS agent refuses names that resolve to private, loopback or link-local
+  addresses, so re-pointing a configured name (DNS rebinding) no longer reaches internal
+  hosts.
+
 ## [1.5.0] - 2026-12-11
 
 Upgrading notes: the `guild_s3_configs.allow_html` column is added on first start (default
