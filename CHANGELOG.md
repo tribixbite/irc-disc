@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.6.1] - 2026-12-13
+
+Upgrading notes: set `"relayEdits": true` to keep the IRC edit/delete notices.
+
 ### Changed
 - Discord edits and deletions are no longer relayed to IRC by default. The `[EDIT]`,
   `[DELETED]` and `[BULK DELETE]` lines (relay fixed in 1.4.0) now need `"relayEdits": true`.
