@@ -11,8 +11,8 @@ history of this file (`git log -p WORKING.md`).
   rate-limit PMs to IRC users (bot uses the owner's nick). Owner wants the IRC
   join/part/quit lines in Discord: `ircStatusNotices` stays true. Kept: the Discord reply
   "Message not sent - IRC connection is down" (to the sender's own message), rate-limit DM
-  to a Discord sender, statusNotifications (already off unless configured). Not released to
-  npm; deployed from main.
+  to a Discord sender, statusNotifications (already off unless configured). Released as
+  `irc-disc@1.6.1` (tag v1.6.1, run 49073343500); Railway logs show v1.6.1, IRC registered.
 - npm: `irc-disc@1.6.0` from tag `v1.6.0` (OIDC, provenance; run 48934093762). CI now runs
   546 tests on node 22/24 with bun installed (parity test no longer skipped). Live on
   Railway (deploy 5abd5f88: v1.6.0, 18 commands, IRC registered).
