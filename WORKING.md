@@ -5,6 +5,14 @@ history of this file (`git log -p WORKING.md`).
 
 ## Status (2026-12-12)
 
+- Noise audit (owner report: IRC got `[EDIT]` spam). Only typed text, attachment URLs and
+  explicit `/s3 share` lines should reach a channel. Fixed: edit/delete relay is opt-in
+  (`relayEdits`, default off; the 1.4.0 fix had switched the dormant relay on); no
+  rate-limit PMs to IRC users (bot uses the owner's nick). Live config: `ircStatusNotices`
+  set false (Discord got every IRC join/part/quit/nick line). Kept: the Discord reply
+  "Message not sent - IRC connection is down" (to the sender's own message), rate-limit DM
+  to a Discord sender, statusNotifications (already off unless configured). Not released to
+  npm; deployed from main.
 - npm: `irc-disc@1.6.0` from tag `v1.6.0` (OIDC, provenance; run 48934093762). CI now runs
   546 tests on node 22/24 with bun installed (parity test no longer skipped). Live on
   Railway (deploy 5abd5f88: v1.6.0, 18 commands, IRC registered).

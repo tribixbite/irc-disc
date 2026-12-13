@@ -37,7 +37,7 @@
 
 ### 🔗 **Core Bridging**
 - **Bidirectional messaging** between Discord and IRC channels
-- **Real-time synchronization** with message edit/delete support
+- **Optional edit/delete notices** to IRC (`relayEdits`, off by default)
 - **Rich media handling** with S3-compatible attachment storage
 - **Webhook integration** for enhanced Discord formatting
 - **Private message bridging** with threaded conversations
@@ -145,8 +145,9 @@ The bridge connects Discord channels to IRC channels through a flexible mapping 
 #### Message Synchronization
 - **Discord → IRC**: Messages are formatted for IRC compatibility
 - **IRC → Discord**: Messages support rich formatting and mentions
-- **Bidirectional edits**: Edit messages in either platform
-- **Deletion sync**: Delete messages with configurable time windows
+- **Edits and deletions** (opt-in, `"relayEdits": true`): editing or deleting a relayed
+  Discord message within 5 minutes posts an `[EDIT] ...` / `[DELETED] ...` line to IRC. IRC
+  has no edits, so these are extra channel lines; off by default.
 
 #### User Management
 The bridge maintains comprehensive user information:

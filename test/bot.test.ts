@@ -103,15 +103,25 @@ describe('Bot', async () => {
     expect(sendStub).toHaveBeenCalledWith(formatted);
   });
 
-  it('PMs a flooding IRC user once per penalty, not once per rejected line', async () => {
+  it('drops a flooding IRC user\'s lines without PMing them', async () => {
     for (let i = 0; i < 15; i++) {
       await bot.sendToDiscord('flooder', '#irc', `line ${i}`);
     }
     // Burst limit 5: five lines relayed, the 6th starts a cooldown, the rest are dropped
     expect(sendStub).toHaveBeenCalledTimes(5);
-    const pms = sayMock.mock.calls.filter(([target]) => target === 'flooder');
-    expect(pms).toHaveLength(1);
-    expect(pms[0][1]).toMatch(/Rate limit exceeded \(warning 1\/3\)/);
+    // The bot speaks under the operator's nick; it must not message other IRC users itself
+    expect(sayMock).not.toHaveBeenCalled();
+  });
+
+  it('does not relay Discord edits or deletions to IRC unless relayEdits is set', async () => {
+    expect(bot.discord.listenerCount('messageUpdate')).toBe(0);
+    expect(bot.discord.listenerCount('messageDelete')).toBe(0);
+    expect(bot.discord.listenerCount('messageDeleteBulk')).toBe(0);
+
+    await setCustomBot({ ...config, relayEdits: true });
+    expect(bot.discord.listenerCount('messageUpdate')).toBe(1);
+    expect(bot.discord.listenerCount('messageDelete')).toBe(1);
+    expect(bot.discord.listenerCount('messageDeleteBulk')).toBe(1);
   });
 
   it('should lowercase channel names before sending to discord', async () => {

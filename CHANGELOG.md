@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- Discord edits and deletions are no longer relayed to IRC by default. The `[EDIT]`,
+  `[DELETED]` and `[BULK DELETE]` lines (relay fixed in 1.4.0) now need `"relayEdits": true`.
+- IRC users who hit the rate limit are no longer sent a warning PM; their lines are dropped
+  and logged. The bot speaks under the operator's IRC nick, so the PM came from them.
+
 ## [1.6.0] - 2026-12-12
 
 Upgrading notes: new optional config keys `allowPrivateS3Endpoints` and

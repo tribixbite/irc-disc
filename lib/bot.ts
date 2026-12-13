@@ -179,6 +179,8 @@ class Bot {
   channels;
   ircStatusNotices;
   announceSelfJoin;
+  /** Relay Discord edits/deletions to IRC as [EDIT]/[DELETED] lines (opt-in, default off). */
+  relayEdits: boolean;
   webhookOptions;
   ignoreUsers;
 
@@ -296,6 +298,7 @@ class Bot {
     );
     this.ircStatusNotices = options.ircStatusNotices;
     this.announceSelfJoin = options.announceSelfJoin;
+    this.relayEdits = options.relayEdits === true;
     this.webhookOptions = options.webhooks;
 
     // Nicks to ignore
@@ -1032,6 +1035,9 @@ class Bot {
           : Promise.resolve();
       handled.catch((error) => logger.error('Error handling interaction:', error));
     });
+
+    // Edit/delete relay posts extra lines to IRC that nobody typed, so it is opt-in
+    if (!this.relayEdits) return;
 
     this.discord.on('messageUpdate', (oldMessage, newMessage) => {
       this.messageSync.handleMessageEdit(oldMessage, newMessage)
@@ -1877,16 +1883,8 @@ class Bot {
     if (rejection) {
       this.recordRateLimitRejection(`IRC user ${author}`, rejection);
 
-      // One PM when the penalty starts. Answering every rejected line would make the bot
-      // flood a flooding IRC user back (and risk the bot's own flood limits).
-      if (rejection.notify) {
-        try {
-          this.ircClient.say(author, `⚠️ Rate Limit Warning: ${rejection.message}. Please slow down your message sending rate.`);
-        } catch (error) {
-          logger.debug(`Could not send rate limit warning PM to ${author}:`, error);
-        }
-      }
-
+      // No PM back to the IRC user: the bot speaks under the operator's IRC nick, and an
+      // unsolicited warning from it is itself noise. The rejection is logged above.
       return; // Block the message
     }
 

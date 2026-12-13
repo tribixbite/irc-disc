@@ -238,6 +238,9 @@ export const configSchema = z.object({
   ircNickColors: z.array(z.string()).optional(),
   ircStatusNotices: z.boolean().optional(),
   announceSelfJoin: z.boolean().optional(),
+  // Post "[EDIT] ..." / "[DELETED] ..." lines to IRC when a relayed Discord message is
+  // edited or deleted. Off by default: every such line is channel noise on IRC.
+  relayEdits: z.boolean().optional(),
   parallelPingFix: z.boolean().optional(),
   commandCharacters: z.array(z.string()).optional(),
 
