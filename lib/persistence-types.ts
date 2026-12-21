@@ -51,6 +51,10 @@ export interface S3Config {
    * safe when the bucket's public origin hosts nothing else.
    */
   allowHtml: boolean;
+  /**
+   * Accept `.md`/`.markdown` uploads, served as UTF-8 plain text (`/s3 config allow_md`).
+   */
+  allowMarkdown: boolean;
   createdAt: number;
   updatedAt: number;
 }

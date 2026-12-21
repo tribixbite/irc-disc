@@ -32,7 +32,10 @@ vi.mock('../lib/logger', () => ({
   logger: { info: vi.fn(), debug: vi.fn(), warn: vi.fn(), error: vi.fn() },
 }));
 
-import { activeDeleteConfirmations, handleButtonInteraction, pmCommand, s3Command, s3ListSessions } from '../lib/slash-commands';
+import { Collection } from 'discord.js';
+import {
+  activeDeleteConfirmations, handleButtonInteraction, handleContextMenuCommand, pmCommand, s3Command, s3ListSessions,
+} from '../lib/slash-commands';
 import type Bot from '../lib/bot';
 import type { S3Config } from '../lib/persistence';
 
@@ -49,6 +52,7 @@ const s3Config: S3Config = {
   maxFileSizeMb: 10,
   autoShareToIRC: false,
   allowHtml: false,
+  allowMarkdown: false,
   createdAt: 0,
   updatedAt: 0,
 };
@@ -244,6 +248,25 @@ describe('/s3 command', () => {
       expect(sent.map((c) => [c.type, c.input.Key])).toEqual([['put', 'g1/cat.png']]);
     });
 
+    it.each(['upload', 'share'])('explains a missing attachment (%s) without touching S3 or the rate limit', async (subcommand) => {
+      const userId = `no-file-${subcommand}`;
+      const group = subcommand === 'upload' ? 'files' : null;
+      // More attempts than the 5-per-10-minutes limit: none of them may count
+      for (let i = 0; i < 6; i++) {
+        const { interaction } = makeInteraction({ group, subcommand, userId });
+        await s3Command.execute(interaction as never, makeBot() as unknown as Bot);
+        expect(lastEdit(interaction)).toMatch(/^❌ \*\*No file received\*\*.*Upload to S3/s);
+      }
+      expect(sent).toHaveLength(0);
+      expect(fetch).not.toHaveBeenCalled();
+
+      const { interaction } = makeInteraction({ group, subcommand, userId, attachment, booleans: { overwrite: true } });
+      // share posts its embed to the current channel
+      Object.assign(interaction.channel, { send: vi.fn(async () => Promise.resolve()) });
+      await s3Command.execute(interaction as never, makeBot() as unknown as Bot);
+      expect(sent.map((c) => c.type)).toContain('put');
+    });
+
     it('renames instead of overwriting an existing object', async () => {
       const { interaction } = upload({});
       await s3Command.execute(interaction as never, makeBot() as unknown as Bot);
@@ -300,6 +323,24 @@ describe('/s3 command', () => {
       expect(lastEdit(interaction)).toMatch(/HTML uploads allowed/);
     });
 
+    it('allow_md saves the flag without touching the rest of the config', async () => {
+      const bot = makeBot();
+      const { interaction } = makeInteraction({ group: 'config', subcommand: 'allow_md', booleans: { enabled: true } });
+      await s3Command.execute(interaction as never, bot as unknown as Bot);
+      expect(bot.persistence.saveS3Config).toHaveBeenCalledWith({ ...s3Config, allowMarkdown: true, updatedAt: expect.any(Number) });
+      expect(lastEdit(interaction)).toMatch(/Markdown uploads allowed/);
+    });
+
+    it('config set keeps the stored allow_md choice', async () => {
+      const bot = makeBot();
+      bot.persistence.getS3Config.mockResolvedValue({ ...s3Config, allowMarkdown: true });
+      const { interaction } = makeInteraction({
+        group: 'config', subcommand: 'set', strings: { bucket: 'b', region: 'us-east-1', access_key_id: 'AKIA', secret_access_key: 's' },
+      });
+      await s3Command.execute(interaction as never, bot as unknown as Bot);
+      expect(bot.persistence.saveS3Config).toHaveBeenCalledWith(expect.objectContaining({ allowMarkdown: true, allowHtml: false }));
+    });
+
     it('config set keeps the stored allow_html choice', async () => {
       const bot = htmlBot();
       const { interaction } = makeInteraction({
@@ -317,7 +358,7 @@ describe('/s3 command', () => {
       const { interaction } = makeInteraction({ group: 'files', subcommand: 'rename', strings: { old_key: 'page.html', new_key: 'page.txt' } });
       await s3Command.execute(interaction as never, htmlBot() as unknown as Bot);
       expect(sent.find((c) => c.type === 'copy')?.input).toMatchObject({
-        CopySource: 'b/g1/page.html', Key: 'g1/page.txt', MetadataDirective: 'REPLACE', ContentType: 'text/plain', ACL: 'public-read',
+        CopySource: 'b/g1/page.html', Key: 'g1/page.txt', MetadataDirective: 'REPLACE', ContentType: 'text/plain; charset=utf-8', ACL: 'public-read',
       });
     });
   });
@@ -430,6 +471,107 @@ describe('/s3 command', () => {
       await s3Command.execute(interaction as never, bot as unknown as Bot);
       expect(bot.persistence.saveS3Config).toHaveBeenCalledWith(expect.objectContaining({ keyPrefix: 'uploads', defaultFolder: 'misc' }));
     });
+  });
+});
+
+describe('"Upload to S3" message context menu', () => {
+  const notFound = async (cmd: { type: string }) =>
+    cmd.type === 'head'
+      ? Promise.reject(Object.assign(new Error('NotFound'), { name: 'NotFound', $metadata: { httpStatusCode: 404 } }))
+      : Promise.resolve({});
+  let user = 0;
+
+  /** MessageContextMenuInteraction stub whose target message carries `attachments`. */
+  function makeMenuInteraction(attachments: unknown) {
+    const interaction = {
+      guildId: GUILD,
+      channelId: 'chan-1',
+      commandName: 'Upload to S3',
+      user: { id: `menu-user-${++user}`, username: 'alice', tag: 'alice#0001' },
+      memberPermissions: { has: () => true },
+      deferred: false,
+      replied: false,
+      targetMessage: { attachments },
+      deferReply: vi.fn(async () => {
+        interaction.deferred = true;
+        return Promise.resolve();
+      }),
+      reply: vi.fn(async () => Promise.resolve()),
+      editReply: vi.fn(async () => Promise.resolve()),
+      followUp: vi.fn(async () => Promise.resolve()),
+    };
+    return interaction;
+  }
+
+  beforeEach(() => {
+    sent.length = 0;
+    sendImpl.current = notFound;
+    vi.stubGlobal('fetch', vi.fn(async () => Promise.resolve(new Response('data'))));
+  });
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('uploads every attachment of a cached message and lists the URLs', async () => {
+    const attachments = new Collection([
+      ['1', { name: 'cat.png', url: 'https://cdn.discordapp.com/cat.png', size: 10 }],
+      ['2', { name: 'notes.txt', url: 'https://cdn.discordapp.com/notes.txt', size: 10 }],
+    ]);
+    const interaction = makeMenuInteraction(attachments);
+    await handleContextMenuCommand(interaction as never, makeBot() as unknown as Bot);
+
+    expect(sent.filter((c) => c.type === 'put').map((c) => c.input.Key)).toEqual(['g1/cat.png', 'g1/notes.txt']);
+    const content = lastEdit(interaction);
+    expect(content).toMatch(/✅ `cat\.png`\nhttps:\/\/.*cat\.png/);
+    expect(content).toMatch(/✅ `notes\.txt`/);
+  });
+
+  it('reads the raw API payload of an uncached message', async () => {
+    const interaction = makeMenuInteraction([{ filename: 'cat.png', url: 'https://cdn.discordapp.com/cat.png', size: 10 }]);
+    await handleContextMenuCommand(interaction as never, makeBot() as unknown as Bot);
+    expect(sent.filter((c) => c.type === 'put').map((c) => c.input.Key)).toEqual(['g1/cat.png']);
+  });
+
+  it('reports each file separately: a refused type does not stop the others', async () => {
+    const interaction = makeMenuInteraction([
+      { filename: 'notes.md', url: 'https://cdn.discordapp.com/notes.md', size: 10 },
+      { filename: 'cat.png', url: 'https://cdn.discordapp.com/cat.png', size: 10 },
+    ]);
+    await handleContextMenuCommand(interaction as never, makeBot() as unknown as Bot);
+    const content = lastEdit(interaction);
+    expect(content).toMatch(/❌ `notes\.md`: File type \.md is not allowed\..*allow_md/);
+    expect(content).toMatch(/✅ `cat\.png`/);
+  });
+
+  it('accepts Markdown once the guild allows it', async () => {
+    const bot = makeBot();
+    bot.persistence.getS3Config.mockResolvedValue({ ...s3Config, allowMarkdown: true });
+    const interaction = makeMenuInteraction([{ filename: 'notes.md', url: 'https://cdn.discordapp.com/notes.md', size: 10 }]);
+    await handleContextMenuCommand(interaction as never, bot as unknown as Bot);
+    expect(sent.find((c) => c.type === 'put')?.input).toMatchObject({ Key: 'g1/notes.md', ContentType: 'text/plain; charset=utf-8' });
+  });
+
+  it('says so when the message has no files', async () => {
+    const interaction = makeMenuInteraction(new Collection());
+    await handleContextMenuCommand(interaction as never, makeBot() as unknown as Bot);
+    expect(lastEdit(interaction)).toBe('❌ That message has no attached files.');
+    expect(sent).toHaveLength(0);
+  });
+
+  it('auto-shares to the mapped IRC channel when the guild enabled it', async () => {
+    const bot = makeBot({ channelMapping: { 'chan-1': '#irc' } });
+    bot.persistence.getS3Config.mockResolvedValue({ ...s3Config, autoShareToIRC: true });
+    const interaction = makeMenuInteraction([{ filename: 'cat.png', url: 'https://cdn.discordapp.com/cat.png', size: 10 }]);
+    await handleContextMenuCommand(interaction as never, bot as unknown as Bot);
+    expect(bot.ircClient.say).toHaveBeenCalledWith('#irc', expect.stringMatching(/^alice uploaded cat\.png - https:\/\//));
+  });
+
+  it('refuses guilds the bridge does not serve', async () => {
+    const bot = makeBot({ getBridgedGuildIds: vi.fn().mockResolvedValue(new Set()) });
+    const interaction = makeMenuInteraction([{ filename: 'cat.png', url: 'https://cdn.discordapp.com/cat.png', size: 10 }]);
+    await handleContextMenuCommand(interaction as never, bot as unknown as Bot);
+    expect(interaction.reply).toHaveBeenCalledWith(expect.objectContaining({ content: '❌ This bot does not bridge this server.' }));
+    expect(sent).toHaveLength(0);
   });
 });
 

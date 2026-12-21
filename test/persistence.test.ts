@@ -112,6 +112,7 @@ describe('persistence backends', () => {
     expect(legacy.migratedMetric).toBe('42');
     expect(legacy.s3Secret).toBe('legacy-secret-value');
     expect(legacy.s3AllowHtml).toBe(false);
+    expect(legacy.s3AllowMarkdown).toBe(false);
     // created_at added and backfilled from last_activity (ms -> s)
     expect(legacy.pmCreatedAt).toEqual([{ irc_nick: 'olduser', created_at: 1700000000 }]);
     // Existing message_mappings data is left alone; the legacy metrics table is folded and dropped

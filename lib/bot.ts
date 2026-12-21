@@ -36,7 +36,7 @@ import { validateChannelMapping } from './validators';
 import { formatFromDiscordToIRC, formatFromIRCToDiscord, NO_MENTIONS } from './formatting';
 // Use runtime-conditional persistence (Bun.Database for Bun, sqlite3 for Node)
 import { PersistenceService } from './persistence-wrapper';
-import { registerSlashCommands, handleSlashCommand, handleButtonInteraction } from './slash-commands';
+import { registerSlashCommands, handleSlashCommand, handleButtonInteraction, handleContextMenuCommand } from './slash-commands';
 import { MessageSynchronizer } from './message-sync';
 import { MetricsCollector } from './metrics';
 import { MetricsServer } from './metrics-server';
@@ -275,6 +275,12 @@ class Bot {
     this.server = options.server;
     this.nickname = options.nickname;
     this.ircOptions = options.ircOptions;
+    // irc-upd's debug mode logs every line it sends, including SASL AUTHENTICATE, PASS and
+    // NickServ IDENTIFY with their passwords. Warn loudly so it is never left on by accident.
+    if ((options.ircOptions as { debug?: unknown } | undefined)?.debug === true) {
+      logger.warn('⚠️ ircOptions.debug is on: the IRC library will log every line it sends, including passwords '
+        + '(SASL, PASS, NickServ IDENTIFY). Turn it off unless you are debugging, and treat these logs as secret.');
+    }
     this.ircConnectionOverrides = Bot.connectionOverridesFrom(options);
     this.nickServGhost = options.nickServGhost !== false;
 
@@ -1030,9 +1036,11 @@ class Bot {
     this.discord.on('interactionCreate', (interaction) => {
       const handled = interaction.isCommand()
         ? handleSlashCommand(interaction, this)
-        : interaction.isButton()
-          ? handleButtonInteraction(interaction, this)
-          : Promise.resolve();
+        : interaction.isMessageContextMenu()
+          ? handleContextMenuCommand(interaction, this)
+          : interaction.isButton()
+            ? handleButtonInteraction(interaction, this)
+            : Promise.resolve();
       handled.catch((error) => logger.error('Error handling interaction:', error));
     });
 
@@ -2074,23 +2082,6 @@ class Bot {
   executeIRCCommand(command: string, ...args: string[]): void {
     logger.info(`Executing IRC command: ${command} ${args.join(' ')}`);
     this.ircClient.send(command, ...args);
-  }
-
-  /**
-   * Send raw IRC message (DANGEROUS: for internal use or trusted input only)
-   */
-  sendRawIRC(rawMessage: string): void {
-    // CRITICAL: Add sanitization to prevent command injection
-    const sanitizedMessage = rawMessage.replace(/[\r\n]/g, '');
-    if (sanitizedMessage !== rawMessage) {
-      logger.warn(`Attempted to send raw IRC message with newlines, stripping them: ${rawMessage}`);
-    }
-    if (!sanitizedMessage) {
-      logger.warn('Attempted to send an empty raw IRC message.');
-      return;
-    }
-    logger.info(`Sending raw IRC message: ${sanitizedMessage}`);
-    this.ircClient.conn?.write(`${sanitizedMessage}\r\n`);
   }
 
   /**

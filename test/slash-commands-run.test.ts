@@ -18,7 +18,6 @@ import {
   ircChannelInfoCommand,
   ircWhoCommand,
   ircCommandCommand,
-  ircListsCommand,
   ircChannelDiscoveryCommand,
   type SlashCommand,
 } from '../lib/slash-commands';
@@ -117,7 +116,6 @@ describe('runCommand adoption: permissions', () => {
     ircChannelInfoCommand,
     ircWhoCommand,
     ircCommandCommand,
-    ircListsCommand,
     ircChannelDiscoveryCommand,
   ].map((command) => [command.data.name, command] as const))('/%s refuses non-admins before doing any work', async (_name, command) => {
     const { interaction, calls } = makeInteraction({ admin: false, subcommand: 'status' });

@@ -7,7 +7,9 @@ import {
   handleSlashCommand,
   handleButtonInteraction,
   activeDeleteConfirmations,
+  contextMenuCommands,
 } from '../lib/slash-commands';
+import { Permissions } from 'discord.js';
 import type Bot from '../lib/bot';
 
 // Type helper for testing command data structure
@@ -26,7 +28,27 @@ interface TestCommandData {
 
 describe('Slash Commands', () => {
   it('should export correct number of commands', () => {
-    expect(slashCommands).toHaveLength(18);
+    expect(slashCommands).toHaveLength(17);
+    expect(slashCommands.map((c) => c.data.name)).not.toContain('irc-lists');
+  });
+
+  it('registers the "Upload to S3" message context menu, admin-only', () => {
+    expect(contextMenuCommands.map((c) => c.data)).toEqual([
+      expect.objectContaining({ type: 'MESSAGE', name: 'Upload to S3', defaultMemberPermissions: Permissions.FLAGS.ADMINISTRATOR }),
+    ]);
+  });
+
+  it('marks the s3 upload/share file option optional (Discord refuses a dropped required attachment)', () => {
+    const s3 = slashCommands.find((c) => c.data.name === 's3')!.data as { options: Array<{ name: string; options?: Array<{ name: string; required?: boolean; options?: Array<{ name: string; required?: boolean }> }> }> };
+    const upload = s3.options.find((o) => o.name === 'files')!.options!.find((o) => o.name === 'upload')!;
+    const share = s3.options.find((o) => o.name === 'share')!;
+    expect(upload.options!.find((o) => o.name === 'file')!.required).toBe(false);
+    expect(share.options!.find((o) => o.name === 'file')!.required).toBe(false);
+  });
+
+  it('irc-command no longer offers raw', () => {
+    const cmd = slashCommands.find((c) => c.data.name === 'irc-command')!.data as { options: Array<{ name: string }> };
+    expect(cmd.options.map((o) => o.name)).not.toContain('raw');
   });
 
   it('should have proper command data structure', () => {
@@ -55,7 +77,7 @@ describe('Slash Commands', () => {
     const configGroup = data.options!.find((opt) => opt.name === 'config');
     expect(configGroup).toBeDefined();
     expect(configGroup!.type).toBe('SUB_COMMAND_GROUP');
-    expect(configGroup!.options).toHaveLength(5); // set, allow_html, view, test, remove
+    expect(configGroup!.options).toHaveLength(6); // set, allow_html, allow_md, view, test, remove
 
     // Check files subcommand group
     const filesGroup = data.options!.find((opt) => opt.name === 'files');

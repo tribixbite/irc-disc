@@ -1,6 +1,10 @@
 import {
+  BaseCommandInteraction,
+  Collection,
   CommandInteraction,
   ButtonInteraction,
+  MessageApplicationCommandData,
+  MessageContextMenuInteraction,
   MessageComponentInteraction,
   Permissions,
   MessageEmbed,
@@ -32,6 +36,23 @@ export interface SlashCommand {
   data: ApplicationCommandData;
   execute: (interaction: CommandInteraction, bot: Bot) => Promise<void>;
 }
+
+/** A message context-menu command (right-click a message → Apps). */
+export interface MessageContextMenuCommand {
+  data: MessageApplicationCommandData;
+  execute: (interaction: MessageContextMenuInteraction, bot: Bot) => Promise<void>;
+}
+
+/**
+ * Shown when `/s3 files upload` or `/s3 share` arrives without its file. The option is not
+ * marked required: when a Discord client drops the attachment (its upload unfinished or
+ * failed), Discord itself refuses a required option with "Invalid Form Body: Missing
+ * interaction application command option" and the bot never hears of it. Optional, the
+ * command arrives and the user gets this explanation and a way around it.
+ */
+const NO_ATTACHMENT_MESSAGE =
+  '❌ **No file received**\n\nDiscord sent the command without the attachment (its upload may not have finished). '
+  + 'Try again, or post the file as a normal message, then right-click it (long-press on mobile) → **Apps** → **Upload to S3**.';
 
 /** Shown when a command that needs the IRC connection runs while it is down. */
 const IRC_NOT_CONNECTED_MESSAGE =
@@ -66,7 +87,7 @@ interface RunCommandOptions {
  * the user never sees an endless "thinking..." state, and follows up on an answered one).
  */
 async function runCommand(
-  interaction: CommandInteraction,
+  interaction: BaseCommandInteraction,
   options: RunCommandOptions,
   handler: () => Promise<void>
 ): Promise<void> {
@@ -1108,7 +1129,8 @@ function createGuildUploader(config: S3Config, bot: Bot): S3Uploader {
     keyPrefix: config.keyPrefix,
     publicUrlBase: config.publicUrlBase,
     forcePathStyle: config.forcePathStyle,
-    allowHtml: config.allowHtml
+    allowHtml: config.allowHtml,
+    allowMarkdown: config.allowMarkdown
   });
 }
 
@@ -1132,10 +1154,14 @@ interface UploadTarget {
  */
 async function resolveUploadTarget(uploader: S3Uploader, folder: string | undefined, filename: string, overwrite = false): Promise<UploadTarget> {
   const name = normalizeS3Key(filename, { label: 'file name' });
-  // The uploader knows whether this guild opted in to HTML (/s3 config allow_html)
+  // The uploader knows whether this guild opted in to HTML/Markdown (/s3 config allow_html, allow_md)
   if (!uploader.isSupportedFileType(name)) {
     const ext = name.includes('.') ? name.substring(name.lastIndexOf('.')) : '(none)';
-    throw new Error(`File type ${ext} is not allowed. Allowed: images, PDF, text, JSON, ZIP, MP4, MP3, WAV${uploader.allowsHtml ? ', HTML' : ''}.`);
+    const optIns = `${uploader.allowsHtml ? ', HTML' : ''}${uploader.allowsMarkdown ? ', Markdown' : ''}`;
+    const hint = (ext === '.md' || ext === '.markdown') && !uploader.allowsMarkdown
+      ? ' An admin can allow Markdown with `/s3 config allow_md enabled:true`.'
+      : '';
+    throw new Error(`File type ${ext} is not allowed. Allowed: images, PDF, text, JSON, ZIP, MP4, MP3, WAV${optIns}.${hint}`);
   }
   const cleanFolder = folder ? normalizeS3Key(folder, { label: 'folder' }) : undefined;
   const requested = normalizeS3Key(cleanFolder ? `${cleanFolder}/${name}` : name);
@@ -1239,8 +1265,10 @@ async function handleS3ConfigCommands(interaction: CommandInteraction, bot: Bot,
       const rawDefaultFolder = interaction.options.getString('default_folder') || undefined;
       const autoShareToIRC = interaction.options.getBoolean('auto_share_to_irc') ?? false;
       const urlShortenerPrefix = interaction.options.getString('url_shortener_prefix') || undefined;
-      // Changed only by /s3 config allow_html, so re-running set keeps the guild's choice
-      const allowHtml = (await bot.persistence?.getS3Config(guildId))?.allowHtml ?? false;
+      // Changed only by /s3 config allow_html / allow_md, so re-running set keeps the guild's choices
+      const previous = await bot.persistence?.getS3Config(guildId);
+      const allowHtml = previous?.allowHtml ?? false;
+      const allowMarkdown = previous?.allowMarkdown ?? false;
 
       if (maxFileSizeMb < 1 || maxFileSizeMb > 500) {
         await interaction.editReply({ content: '❌ Max file size must be 1-500 MB.' });
@@ -1270,7 +1298,7 @@ async function handleS3ConfigCommands(interaction: CommandInteraction, bot: Bot,
       await bot.s3KeyStore.getOrCreate();
 
       try {
-        const s3Config: S3Config = { guildId, bucket, region, endpoint, accessKeyId, secretAccessKey, keyPrefix, publicUrlBase: undefined, forcePathStyle: !!endpoint, maxFileSizeMb, allowedRoles: undefined, defaultFolder, autoShareToIRC, urlShortenerPrefix, allowHtml, createdAt: Date.now(), updatedAt: Date.now() };
+        const s3Config: S3Config = { guildId, bucket, region, endpoint, accessKeyId, secretAccessKey, keyPrefix, publicUrlBase: undefined, forcePathStyle: !!endpoint, maxFileSizeMb, allowedRoles: undefined, defaultFolder, autoShareToIRC, urlShortenerPrefix, allowHtml, allowMarkdown, createdAt: Date.now(), updatedAt: Date.now() };
         if (!bot.persistence) throw new Error('Database not available');
         await bot.persistence.saveS3Config(s3Config);
 
@@ -1313,6 +1341,7 @@ async function handleS3ConfigCommands(interaction: CommandInteraction, bot: Bot,
       if (config.endpoint) embed.addField('Endpoint', config.endpoint, false);
       if (config.keyPrefix) embed.addField('Prefix', config.keyPrefix, true);
       embed.addField('HTML uploads', config.allowHtml ? 'Allowed (served as text/html)' : 'Blocked', true);
+      embed.addField('Markdown uploads', config.allowMarkdown ? 'Allowed (served as plain text)' : 'Blocked', true);
       embed.addField('Access Key', `${config.accessKeyId.substring(0, 8)}...`, true).addField('Secret', '••••••••', true);
       await interaction.editReply({ embeds: [embed] });
       break;
@@ -1330,6 +1359,21 @@ async function handleS3ConfigCommands(interaction: CommandInteraction, bot: Bot,
           ? '✅ **HTML uploads allowed**\n\n`.html`/`.htm` files are stored as `text/html`, so their scripts run on the bucket\'s public domain. '
             + 'Only use this when that domain serves nothing else (no other site, no cookies or logins). Already uploaded HTML files stay as they are: upload them again.'
           : '✅ **HTML uploads blocked**\n\nHTML files already in the bucket are still served as pages: delete them, or rename them to `.txt` to serve them as text.'
+      });
+      break;
+    }
+
+    case 'allow_md': {
+      if (!bot.persistence) { await interaction.editReply({ content: '❌ Database not available.' }); return; }
+      const config = await bot.persistence.getS3Config(guildId);
+      if (!config) { await interaction.editReply({ content: '❌ Use `/s3 config set` first.' }); return; }
+
+      const enabled = interaction.options.getBoolean('enabled', true);
+      await bot.persistence.saveS3Config({ ...config, allowMarkdown: enabled, updatedAt: Date.now() });
+      await interaction.editReply({
+        content: enabled
+          ? '✅ **Markdown uploads allowed**\n\n`.md`/`.markdown` files are stored as UTF-8 plain text, so browsers show them as text.'
+          : '✅ **Markdown uploads blocked**\n\nMarkdown files already in the bucket stay available.'
       });
       break;
     }
@@ -1364,6 +1408,12 @@ async function handleS3FilesCommands(interaction: CommandInteraction, bot: Bot, 
 
   switch (subcommand) {
     case 'upload': {
+      const attachment = interaction.options.getAttachment('file');
+      if (!attachment) {
+        await interaction.editReply({ content: NO_ATTACHMENT_MESSAGE });
+        return;
+      }
+
       // Check rate limit
       const rateLimit = s3RateLimiter.checkLimit(interaction.user.id);
       if (!rateLimit.allowed) {
@@ -1373,7 +1423,6 @@ async function handleS3FilesCommands(interaction: CommandInteraction, bot: Bot, 
         return;
       }
 
-      const attachment = interaction.options.getAttachment('file', true);
       const folder = interaction.options.getString('folder') || config.defaultFolder || undefined;
       const customName = interaction.options.getString('name') || undefined;
       const overwrite = interaction.options.getBoolean('overwrite') ?? false;
@@ -1671,6 +1720,12 @@ async function handleS3ShareCommand(interaction: CommandInteraction, bot: Bot): 
     return;
   }
 
+  const attachment = interaction.options.getAttachment('file');
+  if (!attachment) {
+    await interaction.editReply({ content: NO_ATTACHMENT_MESSAGE });
+    return;
+  }
+
   // Check rate limit
   const rateLimit = s3RateLimiter.checkLimit(interaction.user.id);
   if (!rateLimit.allowed) {
@@ -1680,7 +1735,6 @@ async function handleS3ShareCommand(interaction: CommandInteraction, bot: Bot): 
     return;
   }
 
-  const attachment = interaction.options.getAttachment('file', true);
   const targetChannel = interaction.options.getChannel('channel') || interaction.channel;
   const userMessage = interaction.options.getString('message') || undefined;
   const folder = interaction.options.getString('folder') || config.defaultFolder || undefined;
@@ -1794,13 +1848,17 @@ export const s3Command: SlashCommand = {
         { type: 'SUB_COMMAND', name: 'allow_html', description: 'Allow .html/.htm uploads served as web pages (only for a bucket domain used for nothing else)', options: [
           { type: 'BOOLEAN', name: 'enabled', description: 'true: serve HTML as text/html; false: refuse HTML uploads (default)', required: true }
         ]},
+        { type: 'SUB_COMMAND', name: 'allow_md', description: 'Allow .md/.markdown uploads (served as plain text)', options: [
+          { type: 'BOOLEAN', name: 'enabled', description: 'true: accept Markdown files; false: refuse them (default)', required: true }
+        ]},
         { type: 'SUB_COMMAND', name: 'view', description: 'View configuration' },
         { type: 'SUB_COMMAND', name: 'test', description: 'Test connection' },
         { type: 'SUB_COMMAND', name: 'remove', description: 'Delete configuration' }
       ]},
       { type: 'SUB_COMMAND_GROUP', name: 'files', description: 'File operations', options: [
         { type: 'SUB_COMMAND', name: 'upload', description: 'Upload file to S3', options: [
-          { type: 'ATTACHMENT', name: 'file', description: 'File to upload', required: true },
+          // Not required: see NO_ATTACHMENT_MESSAGE
+          { type: 'ATTACHMENT', name: 'file', description: 'File to upload', required: false },
           { type: 'STRING', name: 'folder', description: 'Optional folder', required: false },
           { type: 'STRING', name: 'name', description: 'Custom filename (default: original name)', required: false },
           { type: 'BOOLEAN', name: 'overwrite', description: 'Replace a file with the same name, keeping its URL (default: add a timestamp)', required: false }
@@ -1824,7 +1882,8 @@ export const s3Command: SlashCommand = {
         ]}
       ]},
       { type: 'SUB_COMMAND', name: 'share', description: 'Upload and share file in channel', options: [
-        { type: 'ATTACHMENT', name: 'file', description: 'File to upload and share', required: true },
+        // Not required: see NO_ATTACHMENT_MESSAGE
+        { type: 'ATTACHMENT', name: 'file', description: 'File to upload and share', required: false },
         { type: 'CHANNEL', name: 'channel', description: 'Target channel (default: current)', required: false },
         { type: 'STRING', name: 'message', description: 'Optional message/caption', required: false },
         { type: 'STRING', name: 'folder', description: 'Optional S3 folder', required: false },
@@ -1849,6 +1908,101 @@ export const s3Command: SlashCommand = {
     });
   }
 };
+
+/** At most this many attachments of one message are stored by "Upload to S3". */
+const CONTEXT_UPLOAD_MAX_FILES = 10;
+
+/** The parts of a message attachment an upload needs, cached message or raw API payload. */
+interface AttachmentRef {
+  name: string;
+  url: string;
+  size: number;
+}
+
+/**
+ * Attachments of a context-menu target. The target is a discord.js Message when the
+ * message is cached, else the raw API payload, whose attachments are a plain array.
+ */
+function targetAttachments(message: MessageContextMenuInteraction['targetMessage']): AttachmentRef[] {
+  const { attachments } = message;
+  if (attachments instanceof Collection) {
+    return [...attachments.values()].map((a) => ({ name: a.name ?? 'file', url: a.url, size: a.size }));
+  }
+  return attachments.map((a) => ({ name: a.filename, url: a.url, size: a.size }));
+}
+
+/**
+ * Message context menu "Upload to S3": stores the attachments of an already posted message.
+ * It takes no options, so it works when a Discord client fails to send the attachment of
+ * `/s3 files upload` (see NO_ATTACHMENT_MESSAGE): the file went up with the message.
+ * Uses the guild's default folder, never overwrites (a taken name gets a timestamp), and
+ * auto-shares to IRC when the guild enabled auto_share_to_irc, like `/s3 files upload`.
+ */
+export const uploadToS3ContextMenu: MessageContextMenuCommand = {
+  data: {
+    type: 'MESSAGE',
+    name: 'Upload to S3',
+    defaultMemberPermissions: Permissions.FLAGS.ADMINISTRATOR
+  },
+
+  async execute(interaction: MessageContextMenuInteraction, bot: Bot) {
+    await runCommand(interaction, { name: 'Upload to S3', defer: true, errorMessage: (error) => `❌ Upload failed: ${error.message}` }, async () => {
+      if (!bot.persistence) {
+        await interaction.editReply({ content: '❌ Database not available.' });
+        return;
+      }
+      const config = await bot.persistence.getS3Config(interaction.guildId!);
+      if (!config) {
+        await interaction.editReply({ content: '❌ **Not Configured**\n\nUse `/s3 config set` first.' });
+        return;
+      }
+
+      const attachments = targetAttachments(interaction.targetMessage);
+      if (attachments.length === 0) {
+        await interaction.editReply({ content: '❌ That message has no attached files.' });
+        return;
+      }
+
+      const uploader = createGuildUploader(config, bot);
+      const folder = config.defaultFolder || undefined;
+      const lines: string[] = [];
+      for (const attachment of attachments.slice(0, CONTEXT_UPLOAD_MAX_FILES)) {
+        // One failed file must not stop the others; each gets its own result line
+        try {
+          if (attachment.size > config.maxFileSizeMb * 1024 * 1024) {
+            throw new Error(`too large (${(attachment.size / 1024 / 1024).toFixed(2)} MB, max ${config.maxFileSizeMb} MB)`);
+          }
+          const rateLimit = s3RateLimiter.checkLimit(interaction.user.id);
+          if (!rateLimit.allowed) {
+            throw new Error(`rate limit reached (5 uploads per 10 minutes); try again in ${rateLimit.retryAfter} s`);
+          }
+          const target = await resolveUploadTarget(uploader, folder, attachment.name);
+          const buffer = await downloadAttachment(attachment.url);
+          const result = await uploader.uploadFile(interaction.user.id, buffer, attachment.name, target.key);
+          if (!result.success || !result.url) throw new Error(result.error ?? 'upload failed');
+
+          const renamed = target.renamedFrom ? ` (renamed from \`${target.renamedFrom}\`)` : '';
+          lines.push(`✅ \`${target.key}\`${renamed}\n${result.url}`);
+
+          if (config.autoShareToIRC && interaction.channelId) {
+            shareToIRC(bot, interaction.channelId, interaction.user.username, target.key, result.url, config.urlShortenerPrefix);
+          }
+        } catch (error) {
+          lines.push(`❌ \`${attachment.name}\`: ${(error as Error).message}`);
+        }
+      }
+      if (attachments.length > CONTEXT_UPLOAD_MAX_FILES) {
+        lines.push(`⚠️ Only the first ${CONTEXT_UPLOAD_MAX_FILES} of ${attachments.length} files were uploaded.`);
+      }
+      // Message content max is 2000 characters
+      const content = lines.join('\n\n');
+      await interaction.editReply({ content: content.length > 2000 ? `${content.slice(0, 1990)}\n…` : content });
+    });
+  }
+};
+
+/** Message context-menu commands, registered alongside the slash commands. */
+export const contextMenuCommands: MessageContextMenuCommand[] = [uploadToS3ContextMenu];
 
 // Mention management command
 export const mentionCommand: SlashCommand = {
@@ -2753,7 +2907,7 @@ export const ircWhoCommand: SlashCommand = {
 export const ircCommandCommand: SlashCommand = {
   data: {
     name: 'irc-command',
-    description: 'Execute raw IRC commands (DANGEROUS - admin only)',
+    description: 'Send IRC commands (admin only)',
     defaultMemberPermissions: Permissions.FLAGS.ADMINISTRATOR,
     options: [
       {
@@ -2772,19 +2926,6 @@ export const ircCommandCommand: SlashCommand = {
             name: 'arguments',
             description: 'Command arguments (space-separated)',
             required: false
-          }
-        ]
-      },
-      {
-        type: 'SUB_COMMAND',
-        name: 'raw',
-        description: 'Send a raw IRC protocol message',
-        options: [
-          {
-            type: 'STRING',
-            name: 'message',
-            description: 'Raw IRC message (advanced users only)',
-            required: true
           }
         ]
       },
@@ -2882,34 +3023,6 @@ export const ircCommandCommand: SlashCommand = {
           break;
         }
 
-        case 'raw': {
-          const rawMessage = interaction.options.getString('message', true);
-          
-          // Safety check for dangerous raw commands
-          if (rawMessage.toUpperCase().includes('QUIT') || rawMessage.toUpperCase().includes('SQUIT')) {
-            await interaction.reply({ 
-              content: '❌ **Raw Message Blocked**\n\nQUIT and SQUIT commands are not allowed.',
-              ephemeral: true 
-            });
-            return;
-          }
-
-          try {
-            bot.sendRawIRC(rawMessage);
-            
-            await interaction.reply({ 
-              content: `✅ **Raw IRC Message Sent**\n\nSent: \`${rawMessage}\``,
-              ephemeral: true 
-            });
-          } catch (error) {
-            await interaction.reply({ 
-              content: `❌ **Raw Message Failed**\n\nError sending raw message: ${(error as Error).message}`,
-              ephemeral: true 
-            });
-          }
-          break;
-        }
-
         case 'moderation': {
           const action = interaction.options.getString('action', true);
           const target = interaction.options.getString('target', true);
@@ -2994,69 +3107,6 @@ export const ircCommandCommand: SlashCommand = {
           }
           break;
         }
-      }
-      
-    });
-  }
-};
-
-// IRC channel lists command (ban, quiet, exception, invite lists)
-export const ircListsCommand: SlashCommand = {
-  data: {
-    name: 'irc-lists',
-    description: 'View IRC channel ban/quiet/exception/invite lists',
-    defaultMemberPermissions: Permissions.FLAGS.ADMINISTRATOR,
-    options: [
-      {
-        type: 'STRING',
-        name: 'channel',
-        description: 'IRC channel name (e.g., #general)',
-        required: true
-      },
-      {
-        type: 'STRING',
-        name: 'list_type',
-        description: 'Type of list to view',
-        required: true,
-        choices: [
-          { name: 'Ban list (+b)', value: 'b' },
-          { name: 'Quiet list (+q)', value: 'q' },
-          { name: 'Exception list (+e)', value: 'e' },
-          { name: 'Invite list (+I)', value: 'I' }
-        ]
-      }
-    ]
-  },
-  async execute(interaction: CommandInteraction, bot: Bot) {
-    // Deferred (as before the runCommand refactor): sends a MODE query to the server
-    await runCommand(interaction, { name: 'irc-lists', defer: true, errorMessage: '❌ Failed to execute lists command.' }, async () => {
-      const channel = interaction.options.getString('channel', true);
-      const listType = interaction.options.getString('list_type', true);
-      
-      // Ensure channel starts with #
-      const channelName = channel.startsWith('#') ? channel : `#${channel}`;
-
-      try {
-        // Send MODE command to query the list
-        bot.executeIRCCommand('MODE', channelName, `+${listType}`);
-
-        // TODO: collect the list replies (367/368, 728/729, 348/349, 346/347) and show
-        // them here; for now this only confirms that the query was sent.
-        const listNames = {
-          'b': 'Ban List',
-          'q': 'Quiet List', 
-          'e': 'Exception List',
-          'I': 'Invite List'
-        };
-        
-        await interaction.editReply({ 
-          content: `✅ **${listNames[listType as keyof typeof listNames]} Query Sent**\n\nRequested ${listNames[listType as keyof typeof listNames].toLowerCase()} for ${channelName}.\n\n⚠️ **Note**: Results will appear in IRC client logs. Full list viewing in Discord will be implemented in a future update.`
-        });
-        
-      } catch (error) {
-        await interaction.editReply({ 
-          content: `❌ **List Query Failed**\n\nError querying ${listType} list for ${channelName}: ${(error as Error).message}` 
-        });
       }
       
     });
@@ -3390,7 +3440,6 @@ export const slashCommands: SlashCommand[] = [
   ircChannelInfoCommand,
   ircWhoCommand,
   ircCommandCommand,
-  ircListsCommand,
   ircChannelDiscoveryCommand
 ];
 
@@ -3403,7 +3452,10 @@ export async function registerSlashCommands(bot: Bot): Promise<void> {
       return;
     }
 
-    const commandData = slashCommands.map(command => command.data);
+    const commandData: ApplicationCommandData[] = [
+      ...slashCommands.map(command => command.data),
+      ...contextMenuCommands.map(command => command.data)
+    ];
     const bridgedGuildIds = await bot.getBridgedGuildIds();
 
     // Guild-scoped registration only, and only in guilds the bridge serves. Global commands
@@ -3446,7 +3498,7 @@ export async function registerSlashCommands(bot: Bot): Promise<void> {
  * Bot.getBridgedGuildIds). Commands are only registered there, but stale registrations
  * or crafted interactions must be refused too.
  */
-async function isFromBridgedGuild(interaction: CommandInteraction | ButtonInteraction, bot: Bot): Promise<boolean> {
+async function isFromBridgedGuild(interaction: BaseCommandInteraction | ButtonInteraction, bot: Bot): Promise<boolean> {
   if (!interaction.guildId) return false;
   return (await bot.getBridgedGuildIds()).has(interaction.guildId);
 }
@@ -3456,7 +3508,7 @@ async function isFromBridgedGuild(interaction: CommandInteraction | ButtonIntera
  * (otherwise it would stay on "thinking..."); one already answered gets a followUp.
  * Never throws: the interaction token may have expired.
  */
-async function replyErrorSafely(interaction: CommandInteraction | ButtonInteraction, content: string): Promise<void> {
+async function replyErrorSafely(interaction: BaseCommandInteraction | ButtonInteraction, content: string): Promise<void> {
   try {
     if (interaction.deferred && !interaction.replied) {
       await interaction.editReply({ content, embeds: [], components: [] });
@@ -3489,6 +3541,27 @@ export async function handleSlashCommand(interaction: CommandInteraction, bot: B
     bot.metrics.recordCommand(true);
   } catch (error) {
     logger.error(`Error executing slash command ${interaction.commandName}:`, error);
+    await replyErrorSafely(interaction, '❌ There was an error executing this command.');
+  }
+}
+
+/** Route a message context-menu interaction (right-click a message → Apps). */
+export async function handleContextMenuCommand(interaction: MessageContextMenuInteraction, bot: Bot): Promise<void> {
+  if (!(await isFromBridgedGuild(interaction, bot))) {
+    logger.warn(`Refused "${interaction.commandName}" from non-bridged guild ${interaction.guildId ?? '(DM)'} by ${interaction.user.tag}`);
+    await replyErrorSafely(interaction, '❌ This bot does not bridge this server.');
+    return;
+  }
+  const command = contextMenuCommands.find(cmd => cmd.data.name === interaction.commandName);
+  if (!command) {
+    await replyErrorSafely(interaction, '❌ Unknown command.');
+    return;
+  }
+  try {
+    await command.execute(interaction, bot);
+    bot.metrics.recordCommand(true);
+  } catch (error) {
+    logger.error(`Error executing context menu command ${interaction.commandName}:`, error);
     await replyErrorSafely(interaction, '❌ There was an error executing this command.');
   }
 }

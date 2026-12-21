@@ -357,12 +357,6 @@ Advanced user search across the IRC network
 - Real-time WHO query execution with timeout handling
 - Comprehensive user information display with connection details
 
-#### `/irc-lists [subcommand]`
-View channel access control lists
-- `bans <channel>` - View ban list for channel
-- `quiets <channel>` - View quiet list for channel
-- `exceptions <channel>` - View ban exception list
-
 ### 🔧 **System Management**
 
 #### `/irc-metrics [subcommand]`
@@ -434,6 +428,10 @@ Comprehensive S3 file storage management with per-guild configuration
   when that domain (or `publicUrlBase` CDN) serves nothing else: no other site, cookies or
   logins. Bridged attachments never use it. Turning it off does not change HTML already
   uploaded: delete those files or rename them to `.txt`
+- `allow_md enabled:<true|false>` - Allow `.md`/`.markdown` uploads (default: off; `set`
+  keeps the current choice). They are stored as `text/plain; charset=utf-8`, so every
+  browser shows the file as text (Firefox offers `text/markdown` as a download instead).
+  `.txt` files are also served with `charset=utf-8` from this version
 - `view` - Display current S3 configuration (credentials hidden)
 - `test` - Test S3 connection and verify bucket access
 - `remove` - Delete S3 configuration for this server
@@ -482,6 +480,18 @@ Comprehensive S3 file storage management with per-guild configuration
   - Optional folder organization
   - `overwrite:true` replaces a file with the same name, as in `upload`
   - Rate limited: 5 uploads per 10 minutes per user
+
+**If Discord says "Missing interaction application command option"**: Discord itself
+refused the command because your client sent it without the file (its upload had not
+finished or failed). The `file` option is optional for that reason: the bot then answers
+"No file received" instead. Try again, or use the message menu below.
+
+**Upload to S3** (message menu: right-click a message, or long-press on mobile → Apps)
+- Uploads every file attached to an already posted message (up to 10), using the default
+  folder; a name that is already taken gets a timestamp, never overwritten
+- Replies only to you with one line per file (URL, or why that file was refused)
+- Auto-shares to IRC when `auto_share_to_irc` is on, like `upload`
+- Takes no options, so it works when the `/s3` attachment option does not
 
 **Status** (`/s3 status`)
 - Display comprehensive S3 system status and configuration summary

@@ -113,6 +113,16 @@ describe('Bot', async () => {
     expect(sayMock).not.toHaveBeenCalled();
   });
 
+  it('warns at startup only when ircOptions.debug would log credentials', async () => {
+    const debugWarning = () => vi.mocked(logger.warn).mock.calls.filter(([msg]) => typeof msg === 'string' && msg.includes('ircOptions.debug is on'));
+    // The constructor warns; setCustomBot would clear the mock afterwards, so construct directly
+    vi.mocked(logger.warn).mockClear();
+    new Bot({ ...config, ircOptions: { debug: false } });
+    expect(debugWarning()).toHaveLength(0);
+    new Bot({ ...config, ircOptions: { debug: true } });
+    expect(debugWarning()).toHaveLength(1);
+  });
+
   it('does not relay Discord edits or deletions to IRC unless relayEdits is set', async () => {
     expect(bot.discord.listenerCount('messageUpdate')).toBe(0);
     expect(bot.discord.listenerCount('messageDelete')).toBe(0);

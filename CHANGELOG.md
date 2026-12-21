@@ -7,6 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+Upgrading notes: `/irc-lists` and `/irc-command raw` are gone. Markdown uploads need
+`/s3 config allow_md enabled:true`.
+
+### Added
+- `/s3 config allow_md`: per-guild opt-in for `.md`/`.markdown` uploads, stored as
+  `text/plain; charset=utf-8` so browsers show them as text.
+- "Upload to S3" message context menu (Apps): uploads the files of an already posted
+  message. It takes no options, so it works when a client fails to send the `/s3`
+  attachment.
+- Startup warning when `ircOptions.debug` is on (the IRC library then logs passwords).
+
+### Changed
+- `/s3 files upload` and `/s3 share`: the `file` option is no longer required. When a
+  Discord client drops the attachment, Discord refused the required option itself ("Missing
+  interaction application command option") and the bot never saw the command; now the bot
+  replies "No file received" with what to do. Such attempts no longer use up the upload rate
+  limit.
+- `.txt` uploads are served as `text/plain; charset=utf-8` (was `text/plain`, which made
+  browsers guess the encoding).
+
+### Removed
+- `/irc-lists`: it only sent a MODE query and never showed the lists.
+- `/irc-command raw`: it wrote arbitrary lines to the IRC socket. `send` and `moderation`
+  remain.
+
 ## [1.6.1] - 2026-12-13
 
 Upgrading notes: set `"relayEdits": true` to keep the IRC edit/delete notices.

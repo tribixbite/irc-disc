@@ -35,16 +35,27 @@ const SUPPORTED_UPLOAD_EXTENSIONS: ReadonlySet<string> = new Set([
  */
 const HTML_UPLOAD_EXTENSIONS: ReadonlySet<string> = new Set(['.html', '.htm']);
 
+/**
+ * Markdown, accepted only when a guild opts in (`/s3 config allow_md`). Served as UTF-8
+ * plain text: browsers show it inline (Firefox offers `text/markdown` as a download), and
+ * plain text never runs anything.
+ */
+const MARKDOWN_UPLOAD_EXTENSIONS: ReadonlySet<string> = new Set(['.md', '.markdown']);
+
 /** Options for {@link isSupportedUploadType}. */
 export interface UploadTypeOptions {
   /** Also accept `.html`/`.htm` (see {@link HTML_UPLOAD_EXTENSIONS}). */
   allowHtml?: boolean;
+  /** Also accept `.md`/`.markdown` (see {@link MARKDOWN_UPLOAD_EXTENSIONS}). */
+  allowMarkdown?: boolean;
 }
 
 /** True if `filename`'s extension may be uploaded (see {@link SUPPORTED_UPLOAD_EXTENSIONS}). */
 export function isSupportedUploadType(filename: string, options: UploadTypeOptions = {}): boolean {
   const ext = path.extname(filename).toLowerCase();
-  return SUPPORTED_UPLOAD_EXTENSIONS.has(ext) || (options.allowHtml === true && HTML_UPLOAD_EXTENSIONS.has(ext));
+  return SUPPORTED_UPLOAD_EXTENSIONS.has(ext)
+    || (options.allowHtml === true && HTML_UPLOAD_EXTENSIONS.has(ext))
+    || (options.allowMarkdown === true && MARKDOWN_UPLOAD_EXTENSIONS.has(ext));
 }
 
 /**
@@ -87,6 +98,8 @@ export interface S3Config {
   rateLimiter?: S3RateLimiter | null;
   /** Accept `.html`/`.htm` uploads and renames (per-guild opt-in; see HTML_UPLOAD_EXTENSIONS). */
   allowHtml?: boolean;
+  /** Accept `.md`/`.markdown` uploads and renames (per-guild opt-in; see MARKDOWN_UPLOAD_EXTENSIONS). */
+  allowMarkdown?: boolean;
   /**
    * Connect only to public addresses, checked on every connection (see publicOnlyLookup).
    * Set for endpoints a Discord admin chose, so a name re-pointed at a private address
@@ -372,7 +385,8 @@ export class S3Uploader {
       '.ico': 'image/x-icon',
       '.tiff': 'image/tiff',
       '.pdf': 'application/pdf',
-      '.txt': 'text/plain',
+      // charset: without it browsers guess, and UTF-8 text shows as mojibake
+      '.txt': 'text/plain; charset=utf-8',
       '.json': 'application/json',
       '.xml': 'application/xml',
       '.zip': 'application/zip',
@@ -381,7 +395,10 @@ export class S3Uploader {
       '.wav': 'audio/wav',
       // Uploadable only with allowHtml
       '.html': 'text/html; charset=utf-8',
-      '.htm': 'text/html; charset=utf-8'
+      '.htm': 'text/html; charset=utf-8',
+      // Uploadable only with allowMarkdown; plain text so every browser shows it inline
+      '.md': 'text/plain; charset=utf-8',
+      '.markdown': 'text/plain; charset=utf-8'
     };
 
     return mimeTypes[ext] || 'application/octet-stream';
@@ -441,9 +458,14 @@ export class S3Uploader {
     return this.config.allowHtml === true;
   }
 
-  /** Check if a file type is supported for upload (HTML only with `allowHtml`). */
+  /** True when `.md`/`.markdown` may be uploaded (per-guild opt-in). */
+  get allowsMarkdown(): boolean {
+    return this.config.allowMarkdown === true;
+  }
+
+  /** Check if a file type is supported for upload (HTML/Markdown only when opted in). */
   isSupportedFileType(filename: string): boolean {
-    return isSupportedUploadType(filename, { allowHtml: this.config.allowHtml });
+    return isSupportedUploadType(filename, { allowHtml: this.config.allowHtml, allowMarkdown: this.config.allowMarkdown });
   }
 
   /**

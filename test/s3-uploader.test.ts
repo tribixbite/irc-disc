@@ -137,7 +137,7 @@ describe('S3Uploader', () => {
     it('should detect document content types', () => {
       expect((uploader as unknown as S3UploaderWithPrivates).getContentType('document.pdf')).toBe('application/pdf');
       expect((uploader as unknown as S3UploaderWithPrivates).getContentType('data.json')).toBe('application/json');
-      expect((uploader as unknown as S3UploaderWithPrivates).getContentType('text.txt')).toBe('text/plain');
+      expect((uploader as unknown as S3UploaderWithPrivates).getContentType('text.txt')).toBe('text/plain; charset=utf-8');
     });
 
     it('should handle unknown extensions', () => {

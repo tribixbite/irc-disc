@@ -103,7 +103,7 @@ describe('S3Uploader behaviour', () => {
     expect((await upload('u', Buffer.from('<script>'), 'a.txt', 'a.txt', 'text/html')).success).toBe(true);
     expect((await uploader.uploadFile('u', Buffer.from('x'), 'b.PNG')).success).toBe(true);
     const types = sent.filter((c) => c.type === 'put').map((c) => c.input.ContentType);
-    expect(types).toEqual(['text/plain', 'image/png']);
+    expect(types).toEqual(['text/plain; charset=utf-8', 'image/png']);
   });
 
   it('renames without an ACL when the bucket has ACLs disabled', async () => {
@@ -128,6 +128,23 @@ describe('S3Uploader behaviour', () => {
     const html = new S3Uploader({ ...config, rateLimiter: null, allowHtml: true });
     expect((await html.uploadFile('u', Buffer.from('<p>'), 'a.html', 'a.htm')).success).toBe(true);
     expect(sent[0].input).toMatchObject({ Key: 'a.htm', ContentType: 'text/html; charset=utf-8' });
+  });
+
+  it('refuses Markdown unless allowMarkdown is set, then serves it as UTF-8 plain text', async () => {
+    const strict = new S3Uploader({ ...config, rateLimiter: null });
+    const refused = await strict.uploadFile('u', Buffer.from('# hi'), 'notes.md');
+    expect(refused.success).toBe(false);
+    expect(sent).toHaveLength(0);
+    const md = new S3Uploader({ ...config, rateLimiter: null, allowMarkdown: true });
+    expect(md.allowsMarkdown).toBe(true);
+    expect((await md.uploadFile('u', Buffer.from('# hi'), 'notes.md', 'notes.md')).success).toBe(true);
+    expect((await md.uploadFile('u', Buffer.from('# hi'), 'README.MARKDOWN', 'README.MARKDOWN')).success).toBe(true);
+    expect(sent.map((c) => c.input)).toMatchObject([
+      { Key: 'notes.md', ContentType: 'text/plain; charset=utf-8' },
+      { Key: 'README.MARKDOWN', ContentType: 'text/plain; charset=utf-8' },
+    ]);
+    // Markdown opt-in does not open the door to HTML
+    expect((await md.uploadFile('u', Buffer.from('<p>'), 'a.html')).success).toBe(false);
   });
 
   describe('searchObjects', () => {
