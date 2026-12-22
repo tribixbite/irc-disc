@@ -155,6 +155,29 @@ The same maintenance mode is how to take a backup later: set `IRC_DISC_MAINTENAN
 Keep the old copy of the database until the Railway bot has run for a while. To go back,
 stop the Railway service (`railway down`) and start the old bot again.
 
+## Backups
+
+Railway backs up the `/data` volume on a schedule (Pro). This service has daily and weekly
+backups. The CLI (4.66) has no backup command; use the GraphQL API with the CLI's login
+token. The volume instance id is shown by the dashboard or by `volumeInstanceBackupList`
+callers; here it is the `/data` volume's instance in production:
+
+```bash
+node -e '
+const tok = require(process.env.HOME + "/.railway/config.json").user.accessToken;
+const [query, variables] = [process.argv[1], JSON.parse(process.argv[2])];
+fetch("https://backboard.railway.com/graphql/v2", { method: "POST",
+  headers: { "content-type": "application/json", authorization: "Bearer " + tok },
+  body: JSON.stringify({ query, variables }) }).then(r => r.json()).then(j => console.log(JSON.stringify(j)));
+' "$QUERY" "$VARS"
+# schedules:  QUERY='mutation($v:String!,$k:[VolumeInstanceBackupScheduleKind!]!){volumeInstanceBackupScheduleUpdate(volumeInstanceId:$v,kinds:$k)}'
+#             VARS='{"v":"<volume-instance-id>","k":["DAILY","WEEKLY"]}'
+# backup now: QUERY='mutation($v:String!,$n:String){volumeInstanceBackupCreate(volumeInstanceId:$v,name:$n){workflowId}}'
+# list:       QUERY='query($v:String!){volumeInstanceBackupList(volumeInstanceId:$v){id name createdAt usedMB}}'
+```
+
+Take a manual backup before a release that changes the database schema.
+
 ## Checking on it
 
 ```bash

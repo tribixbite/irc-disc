@@ -14,9 +14,12 @@ history of this file (`git log -p WORKING.md`).
   staged with --skip-deploys, applies on next deploy. Owner should change the NickServ
   password (it was in plain text in the config and in logs on 2026-12-11).
 - GitHub `NPM_TOKEN` secret deleted (unused since OIDC publishing).
-- Railway: Wait for CI already on (`source.checkSuites: true`). Volume backup schedule
-  (daily + weekly) NOT set: the MCP call needs owner approval. No crash webhook: needs a
-  private Discord channel webhook URL from the owner.
+- Railway: Wait for CI already on (`source.checkSuites: true`). Volume backups daily +
+  weekly (set via GraphQL, see RAILWAY_SETUP.md#backups); manual backup `pre-1.7.0` taken
+  2026-12-22 13:46 UTC. No crash webhook: needs a private Discord channel webhook URL from
+  the owner.
+- Fable pre-release audit of 39070e9..ea35ddb: no blockers; fixed its findings in 4741adf
+  (menu capped at 5 = upload limit, whole-line reply truncation, stale docs).
 - [ ] Not verified in a real Discord client: allow_md, Upload to S3 menu, the "No file
       received" reply.
 
