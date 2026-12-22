@@ -114,7 +114,10 @@ describe('Bot', async () => {
   });
 
   it('warns at startup only when ircOptions.debug would log credentials', async () => {
-    const debugWarning = () => vi.mocked(logger.warn).mock.calls.filter(([msg]) => typeof msg === 'string' && msg.includes('ircOptions.debug is on'));
+    const debugWarning = () => vi.mocked(logger.warn).mock.calls.filter((args) => {
+      const [msg] = args as unknown[];
+      return typeof msg === 'string' && msg.includes('ircOptions.debug is on');
+    });
     // The constructor warns; setCustomBot would clear the mock afterwards, so construct directly
     vi.mocked(logger.warn).mockClear();
     new Bot({ ...config, ircOptions: { debug: false } });
