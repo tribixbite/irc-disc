@@ -3,6 +3,23 @@
 Current state and open work. Older round-by-round history (v1.1–v1.3.9) lives in git
 history of this file (`git log -p WORKING.md`).
 
+## Status (2026-12-22)
+
+- Unreleased on main (local, not pushed): `/s3 config allow_md`; "Upload to S3" message
+  context menu; `/s3` `file` option optional (Discord refused a dropped required attachment
+  with "Missing interaction application command option" before the bot saw it; cause
+  inferred from that error text, not reproduced); `/irc-lists` and `/irc-command raw`
+  removed; startup warning for `ircOptions.debug`. 561 tests, typecheck, lint clean.
+- Live config: `autoSendCommands` (NickServ IDENTIFY, same password as SASL) removed,
+  staged with --skip-deploys, applies on next deploy. Owner should change the NickServ
+  password (it was in plain text in the config and in logs on 2026-12-11).
+- GitHub `NPM_TOKEN` secret deleted (unused since OIDC publishing).
+- Railway: Wait for CI already on (`source.checkSuites: true`). Volume backup schedule
+  (daily + weekly) NOT set: the MCP call needs owner approval. No crash webhook: needs a
+  private Discord channel webhook URL from the owner.
+- [ ] Not verified in a real Discord client: allow_md, Upload to S3 menu, the "No file
+      received" reply.
+
 ## Status (2026-12-12)
 
 - Noise audit (owner report: IRC got `[EDIT]` spam). Only typed text, attachment URLs and
@@ -70,8 +87,7 @@ history of this file (`git log -p WORKING.md`).
   - [x] That run logged SASL `AUTHENTICATE` and NickServ `IDENTIFY` lines: the config had
         `ircOptions.debug: true` (irc-upd logs every SEND line). Set to false in
         `IRC_DISC_CONFIG`. Owner should change the NickServ password.
-  - [ ] P2 code: warn at startup (or refuse without LOG_LEVEL=debug) when `ircOptions.debug`
-        is on, since irc-upd then logs credentials.
+  - [x] P2 code: startup warning when `ircOptions.debug` is on (2026-12-22).
   - [x] GitHub source connected by owner (2026-12-11); pushes to main deploy automatically.
         Not checked: whether Wait for CI is on (deploys started while/after CI ran).
   - Lesson: `railway up` uploads local file modes; Termux umask 077 made the entrypoint 0700,
@@ -95,11 +111,7 @@ history of this file (`git log -p WORKING.md`).
       `allowPrivateS3Endpoints`; all slash handlers on `runCommand` (requireIRC, withTimeout;
       admin message now lowercase "administrator"); hashed unique-user sets persisted;
       CI installs bun (REQUIRE_BUN); `@nick` mentions.
-- [ ] `/irc-command raw` blocks any line merely containing "QUIT" (e.g. `PRIVMSG #c :quitting`)
-      while `raw` can send commands the `send` blocklist refuses (e.g. OPER). Admin-only;
-      decide on an allow-list for `raw`.
-- [ ] `/irc-lists` never shows the lists (sends MODE, says to read IRC logs); TODO in code
-      names the numerics to collect.
+- [x] `/irc-command raw` and `/irc-lists` removed (2026-12-22).
 
 ### P3
 - [ ] discord.js v13 is unsupported (API v9 still available as of 2026-12). v14 migration
