@@ -19,7 +19,6 @@
 | `/irc-channels` | ✅ Yes (line 299) | Discover and manage IRC channels | Complete with subcommands |
 | `/irc-command` | ✅ Yes (line 308) | Execute IRC commands with safety controls | Complete with subcommands |
 | `/irc-who` | ✅ Yes (line 313) | Execute WHO command to find IRC users | Complete |
-| `/irc-lists` | ✅ Yes (line 319) | View channel access control lists | Complete with subcommands |
 | `/irc-recovery` | ✅ Yes (line 327) | Monitor and control error recovery systems | Complete with subcommands |
 | `/irc-pm` | ❌ **Missing** | Manage IRC private message threads | **Needs documentation** |
 | `/irc-reconnect` | ❌ **Missing** | Force IRC client to reconnect | **Needs documentation** |
@@ -85,7 +84,6 @@ All 9 missing commands should be documented in README.md:
 
 #### Moderation & Commands
 - `/irc-command [subcommand]` - Execute IRC commands with safety controls
-- `/irc-lists [subcommand]` - View channel access control lists
 
 #### Configuration & Features
 - `/irc-pm` - Manage IRC private message threads

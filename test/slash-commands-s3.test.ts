@@ -34,7 +34,7 @@ vi.mock('../lib/logger', () => ({
 
 import { Collection } from 'discord.js';
 import {
-  activeDeleteConfirmations, handleButtonInteraction, handleContextMenuCommand, pmCommand, s3Command, s3ListSessions,
+  activeDeleteConfirmations, handleButtonInteraction, handleContextMenuCommand, joinWithinLimit, pmCommand, s3Command, s3ListSessions,
 } from '../lib/slash-commands';
 import type Bot from '../lib/bot';
 import type { S3Config } from '../lib/persistence';
@@ -549,6 +549,25 @@ describe('"Upload to S3" message context menu', () => {
     const interaction = makeMenuInteraction([{ filename: 'notes.md', url: 'https://cdn.discordapp.com/notes.md', size: 10 }]);
     await handleContextMenuCommand(interaction as never, bot as unknown as Bot);
     expect(sent.find((c) => c.type === 'put')?.input).toMatchObject({ Key: 'g1/notes.md', ContentType: 'text/plain; charset=utf-8' });
+  });
+
+  it('stops at 5 files (the per-user upload limit) and says how many were left', async () => {
+    const interaction = makeMenuInteraction(Array.from({ length: 7 }, (_, i) => (
+      { filename: `f${i}.png`, url: `https://cdn.discordapp.com/f${i}.png`, size: 10 })));
+    await handleContextMenuCommand(interaction as never, makeBot() as unknown as Bot);
+    expect(sent.filter((c) => c.type === 'put')).toHaveLength(5);
+    expect(lastEdit(interaction)).toMatch(/Only the first 5 of 7 files were uploaded/);
+    expect(lastEdit(interaction)).not.toMatch(/rate limit/);
+  });
+
+  it('never cuts a result line in half to fit the 2000-character limit', () => {
+    const blocks = Array.from({ length: 5 }, (_, i) => `✅ \`${'k'.repeat(300)}${i}\`\nhttps://bucket.example/${'u'.repeat(300)}${i}`);
+    const content = joinWithinLimit(blocks);
+    expect(content.length).toBeLessThanOrEqual(2000);
+    const parts = content.split('\n\n');
+    expect(parts.slice(0, -1).every((p) => blocks.includes(p))).toBe(true);
+    expect(parts.at(-1)).toMatch(/^… \d+ more not shown$/);
+    expect(joinWithinLimit(['a', 'b'])).toBe('a\n\nb');
   });
 
   it('says so when the message has no files', async () => {

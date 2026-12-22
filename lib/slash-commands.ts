@@ -1909,8 +1909,37 @@ export const s3Command: SlashCommand = {
   }
 };
 
-/** At most this many attachments of one message are stored by "Upload to S3". */
-const CONTEXT_UPLOAD_MAX_FILES = 10;
+/**
+ * At most this many attachments of one message are stored by "Upload to S3". Each file
+ * takes one token of the per-user upload limit (5 per 10 minutes, see s3-rate-limiter), so
+ * a larger cap would only add files that are certain to be refused.
+ */
+const CONTEXT_UPLOAD_MAX_FILES = 5;
+
+/** Discord's message content limit. */
+const MESSAGE_CONTENT_MAX = 2000;
+
+/**
+ * Join result blocks with blank lines, keeping whole blocks only: a block cut mid-way
+ * could leave half a URL that still looks clickable. Dropped blocks are counted instead.
+ */
+export function joinWithinLimit(blocks: string[], max = MESSAGE_CONTENT_MAX): string {
+  const kept: string[] = [];
+  let length = 0;
+  for (let i = 0; i < blocks.length; i++) {
+    const omitted = `… ${blocks.length - i} more not shown`;
+    const added = (kept.length ? 2 : 0) + blocks[i].length;
+    // Reserve room for the "more not shown" line unless this is the last block
+    const reserve = i < blocks.length - 1 ? 2 + omitted.length : 0;
+    if (length + added + reserve > max) {
+      kept.push(omitted);
+      break;
+    }
+    kept.push(blocks[i]);
+    length += added;
+  }
+  return kept.join('\n\n');
+}
 
 /** The parts of a message attachment an upload needs, cached message or raw API payload. */
 interface AttachmentRef {
@@ -1994,9 +2023,7 @@ export const uploadToS3ContextMenu: MessageContextMenuCommand = {
       if (attachments.length > CONTEXT_UPLOAD_MAX_FILES) {
         lines.push(`⚠️ Only the first ${CONTEXT_UPLOAD_MAX_FILES} of ${attachments.length} files were uploaded.`);
       }
-      // Message content max is 2000 characters
-      const content = lines.join('\n\n');
-      await interaction.editReply({ content: content.length > 2000 ? `${content.slice(0, 1990)}\n…` : content });
+      await interaction.editReply({ content: joinWithinLimit(lines) });
     });
   }
 };

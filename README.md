@@ -47,9 +47,8 @@
 - **Channel discovery** with powerful search and filtering
 - **Dynamic channel management** - join/leave channels on demand
 - **Full moderation suite** - kick, ban, topic management, channel modes
-- **Raw IRC command execution** for advanced administration
+- **IRC command sending** (`/irc-command send`) for advanced administration
 - **WHO/WHOIS queries** with pattern-based network search
-- **Ban/quiet/exception list viewing**
 
 ### 🛡️ **Enterprise Features**
 - **Advanced rate limiting** with spam detection and auto-moderation
@@ -348,7 +347,7 @@ Discover and manage IRC channels
 
 #### `/irc-command [subcommand]`
 Execute IRC commands with safety controls
-- `send <command> [args]` - Send raw IRC commands (admin only)
+- `send <command> [args]` - Send an IRC command with arguments (admin only; QUIT, SQUIT, CONNECT and OPER are refused)
 - `moderation` - Channel moderation tools (kick, ban, topic, modes)
 
 #### `/irc-who <pattern>`
@@ -487,8 +486,9 @@ finished or failed). The `file` option is optional for that reason: the bot then
 "No file received" instead. Try again, or use the message menu below.
 
 **Upload to S3** (message menu: right-click a message, or long-press on mobile → Apps)
-- Uploads every file attached to an already posted message (up to 10), using the default
-  folder; a name that is already taken gets a timestamp, never overwritten
+- Uploads the files attached to an already posted message (up to 5, the per-user upload
+  limit), using the default folder; a name that is already taken gets a timestamp, never
+  overwritten. Each file counts toward the 5-per-10-minutes limit
 - Replies only to you with one line per file (URL, or why that file was refused)
 - Auto-shares to IRC when `auto_share_to_irc` is on, like `upload`
 - Takes no options, so it works when the `/s3` attachment option does not
