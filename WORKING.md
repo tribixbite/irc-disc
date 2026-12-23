@@ -3,15 +3,17 @@
 Current state and open work. Older round-by-round history (v1.1–v1.3.9) lives in git
 history of this file (`git log -p WORKING.md`).
 
-## Status (2026-12-22)
+## Status (2026-12-23)
 
-- Unreleased on main (local, not pushed): `/s3 config allow_md`; "Upload to S3" message
+- Released `irc-disc@1.7.0` (tag v1.7.0, publish run 51336362544, OIDC + provenance).
+  Railway deploy 637ef79f: logs show v1.7.0, migration added `allow_markdown`, 18 commands
+  registered, IRC registered. The staged config change (no `autoSendCommands`) is live.
+- In 1.7.0: `/s3 config allow_md`; "Upload to S3" message
   context menu; `/s3` `file` option optional (Discord refused a dropped required attachment
   with "Missing interaction application command option" before the bot saw it; cause
   inferred from that error text, not reproduced); `/irc-lists` and `/irc-command raw`
-  removed; startup warning for `ircOptions.debug`. 561 tests, typecheck, lint clean.
-- Live config: `autoSendCommands` (NickServ IDENTIFY, same password as SASL) removed,
-  staged with --skip-deploys, applies on next deploy. Owner should change the NickServ
+  removed; startup warning for `ircOptions.debug`. 563 tests, typecheck, lint clean.
+- Live config: `autoSendCommands` (NickServ IDENTIFY, same password as SASL) removed. Owner should change the NickServ
   password (it was in plain text in the config and in logs on 2026-12-11).
 - GitHub `NPM_TOKEN` secret deleted (unused since OIDC publishing).
 - Railway: Wait for CI already on (`source.checkSuites: true`). Volume backups daily +
