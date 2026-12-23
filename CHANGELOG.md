@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.7.0] - 2026-12-23
+
 Upgrading notes: `/irc-lists` and `/irc-command raw` are gone. Markdown uploads need
 `/s3 config allow_md enabled:true`.
 
