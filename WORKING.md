@@ -3,6 +3,17 @@
 Current state and open work. Older round-by-round history (v1.1–v1.3.9) lives in git
 history of this file (`git log -p WORKING.md`).
 
+## Status (2026-12-26)
+
+- Unreleased on main (local): any file type uploads (unknown/active types stored as
+  octet-stream + Content-Disposition: attachment); `/s3` `file` option required again;
+  `allow_md` removed. Owner report: `/s3 files upload` said "No file received" on
+  2026-12-26 23:16 UTC (log shows uploader init, no upload). Cause inferred: an optional
+  attachment option is not shown by the client up front, so the command went without a
+  file; the 2026-12-25 slash uploads (into `sx/`) did work. Not reproduced in a client.
+  The bot now logs `/s3 arrived without a resolved attachment` with the option names.
+- [ ] Needs release + a real-client try of `/s3 files upload` with a .3mf.
+
 ## Status (2026-12-23)
 
 - Released `irc-disc@1.7.0` (tag v1.7.0, publish run 51336362544, OIDC + provenance).
@@ -22,7 +33,7 @@ history of this file (`git log -p WORKING.md`).
   the owner.
 - Fable pre-release audit of 39070e9..ea35ddb: no blockers; fixed its findings in 4741adf
   (menu capped at 5 = upload limit, whole-line reply truncation, stale docs).
-- [ ] Not verified in a real Discord client: allow_md, Upload to S3 menu, the "No file
+- [ ] Not verified in a real Discord client: Upload to S3 menu, the "No file
       received" reply.
 
 ## Status (2026-12-12)
