@@ -1,10 +1,9 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { S3Uploader, S3Config } from '../lib/s3-uploader';
+import { S3Uploader, S3Config, servedAs } from '../lib/s3-uploader';
 
 // Type helper to access private members for testing
 interface S3UploaderWithPrivates {
   generateFilename(originalFilename: string): string;
-  getContentType(filename: string): string;
   generatePublicUrl(key: string): string;
   config: S3Config & { signedUrlExpiry?: number; keyPrefix?: string; forcePathStyle?: boolean };
 }
@@ -63,32 +62,32 @@ describe('S3Uploader', () => {
     });
   });
 
-  describe('File Type Support', () => {
-    beforeEach(() => {
-      uploader = new S3Uploader(s3Config);
+  describe('servedAs', () => {
+    it('serves images, PDFs, text, Markdown and media inline', () => {
+      expect(servedAs('image.JPG')).toEqual({ ContentType: 'image/jpeg' });
+      expect(servedAs('image.webp')).toEqual({ ContentType: 'image/webp' });
+      expect(servedAs('document.pdf')).toEqual({ ContentType: 'application/pdf' });
+      expect(servedAs('text.txt')).toEqual({ ContentType: 'text/plain; charset=utf-8' });
+      expect(servedAs('notes.md')).toEqual({ ContentType: 'text/plain; charset=utf-8' });
+      expect(servedAs('clip.webm')).toEqual({ ContentType: 'video/webm' });
     });
 
-    it('should support common image types', () => {
-      expect(uploader.isSupportedFileType('image.jpg')).toBe(true);
-      expect(uploader.isSupportedFileType('image.png')).toBe(true);
-      expect(uploader.isSupportedFileType('image.gif')).toBe(true);
-      expect(uploader.isSupportedFileType('image.webp')).toBe(true);
+    it('stores every other type as a download', () => {
+      const download = { ContentType: 'application/octet-stream', ContentDisposition: 'attachment' };
+      for (const name of ['part.3mf', 'part.STL', 'setup.exe', 'file.xyz', 'filename', 'x.svg', 'x.xml', 'x.js', 'x.html']) {
+        expect(servedAs(name)).toEqual(download);
+      }
     });
 
-    it('should support other document types', () => {
-      expect(uploader.isSupportedFileType('document.pdf')).toBe(true);
-      expect(uploader.isSupportedFileType('data.json')).toBe(true);
-      expect(uploader.isSupportedFileType('text.txt')).toBe(true);
+    it('serves HTML as a page only with allowHtml', () => {
+      expect(servedAs('page.htm', true)).toEqual({ ContentType: 'text/html; charset=utf-8' });
+      // the opt-in covers HTML only, not other active content
+      expect(servedAs('x.svg', true).ContentDisposition).toBe('attachment');
     });
 
-    it('should reject unsupported file types', () => {
-      expect(uploader.isSupportedFileType('script.exe')).toBe(false);
-      expect(uploader.isSupportedFileType('unknown')).toBe(false);
-      expect(uploader.isSupportedFileType('file.xyz')).toBe(false);
-    });
-
-    it('should handle files without extensions', () => {
-      expect(uploader.isSupportedFileType('filename')).toBe(false);
+    it('follows the uploader config', () => {
+      expect(new S3Uploader(s3Config).servedAs('a.html').ContentDisposition).toBe('attachment');
+      expect(new S3Uploader({ ...s3Config, allowHtml: true }).servedAs('a.html').ContentType).toMatch(/^text\/html/);
     });
   });
 
@@ -124,29 +123,25 @@ describe('S3Uploader', () => {
   });
 
   describe('Content Type Detection', () => {
-    beforeEach(() => {
-      uploader = new S3Uploader(s3Config);
-    });
-
     it('should detect image content types', () => {
-      expect((uploader as unknown as S3UploaderWithPrivates).getContentType('image.jpg')).toBe('image/jpeg');
-      expect((uploader as unknown as S3UploaderWithPrivates).getContentType('image.png')).toBe('image/png');
-      expect((uploader as unknown as S3UploaderWithPrivates).getContentType('image.gif')).toBe('image/gif');
+      expect(servedAs('image.jpg').ContentType).toBe('image/jpeg');
+      expect(servedAs('image.png').ContentType).toBe('image/png');
+      expect(servedAs('image.gif').ContentType).toBe('image/gif');
     });
 
     it('should detect document content types', () => {
-      expect((uploader as unknown as S3UploaderWithPrivates).getContentType('document.pdf')).toBe('application/pdf');
-      expect((uploader as unknown as S3UploaderWithPrivates).getContentType('data.json')).toBe('application/json');
-      expect((uploader as unknown as S3UploaderWithPrivates).getContentType('text.txt')).toBe('text/plain; charset=utf-8');
+      expect(servedAs('document.pdf').ContentType).toBe('application/pdf');
+      expect(servedAs('data.json').ContentType).toBe('application/json');
+      expect(servedAs('text.txt').ContentType).toBe('text/plain; charset=utf-8');
     });
 
     it('should handle unknown extensions', () => {
-      expect((uploader as unknown as S3UploaderWithPrivates).getContentType('file.unknown')).toBe('application/octet-stream');
+      expect(servedAs('file.unknown').ContentType).toBe('application/octet-stream');
     });
 
     it('should be case insensitive', () => {
-      expect((uploader as unknown as S3UploaderWithPrivates).getContentType('IMAGE.JPG')).toBe('image/jpeg');
-      expect((uploader as unknown as S3UploaderWithPrivates).getContentType('Document.PDF')).toBe('application/pdf');
+      expect(servedAs('IMAGE.JPG').ContentType).toBe('image/jpeg');
+      expect(servedAs('Document.PDF').ContentType).toBe('application/pdf');
     });
   });
 

@@ -44,15 +44,31 @@ export interface MessageContextMenuCommand {
 }
 
 /**
- * Shown when `/s3 files upload` or `/s3 share` arrives without its file. The option is not
- * marked required: when a Discord client drops the attachment (its upload unfinished or
- * failed), Discord itself refuses a required option with "Invalid Form Body: Missing
- * interaction application command option" and the bot never hears of it. Optional, the
- * command arrives and the user gets this explanation and a way around it.
+ * Shown when `/s3 files upload` or `/s3 share` arrives without its file. The `file` option
+ * is required, so Discord clients open the file picker straight away (1.7.0 made it
+ * optional and clients stopped asking for the file). Discord itself refuses a command whose
+ * attachment a client dropped ("Missing interaction application command option"), so this
+ * reply is only a fallback in case a resolved attachment is still missing.
  */
 const NO_ATTACHMENT_MESSAGE =
   '❌ **No file received**\n\nDiscord sent the command without the attachment (its upload may not have finished). '
   + 'Try again, or post the file as a normal message, then right-click it (long-press on mobile) → **Apps** → **Upload to S3**.';
+
+/**
+ * Reply with {@link NO_ATTACHMENT_MESSAGE} and log which options Discord sent (names and
+ * types only), so the cause can be read from the logs.
+ */
+async function replyNoAttachment(interaction: CommandInteraction): Promise<void> {
+  const sent = interaction.options.data.map(o => `${o.name}:${o.type}`).join(',');
+  const hoisted = (interaction.options as unknown as { _hoistedOptions?: { name: string; type: string; attachment?: unknown }[] })._hoistedOptions ?? [];
+  logger.warn('/s3 arrived without a resolved attachment', {
+    user: interaction.user.id,
+    subcommand: interaction.options.getSubcommand(false),
+    options: sent,
+    hoisted: hoisted.map(o => `${o.name}:${o.type}${o.attachment ? '+file' : ''}`).join(',')
+  });
+  await interaction.editReply({ content: NO_ATTACHMENT_MESSAGE });
+}
 
 /** Shown when a command that needs the IRC connection runs while it is down. */
 const IRC_NOT_CONNECTED_MESSAGE =
@@ -1129,8 +1145,7 @@ function createGuildUploader(config: S3Config, bot: Bot): S3Uploader {
     keyPrefix: config.keyPrefix,
     publicUrlBase: config.publicUrlBase,
     forcePathStyle: config.forcePathStyle,
-    allowHtml: config.allowHtml,
-    allowMarkdown: config.allowMarkdown
+    allowHtml: config.allowHtml
   });
 }
 
@@ -1145,24 +1160,14 @@ interface UploadTarget {
 /**
  * Validate the folder and file name of a slash-command upload and pick a free key.
  *
- * Applies the same file-type allow-list as bridged attachments (the stored name decides
- * the Content-Type the public bucket serves, so `.svg`/`.html` would be stored XSS), and
- * renames with a timestamp when the key is taken. Errors other than "not found" from the
+ * Any file type is accepted (the uploader serves unknown types as downloads; see
+ * servedAs in lib/s3-uploader.ts). Renames with a timestamp when the key is taken. Errors other than "not found" from the
  * existence probe propagate, so a 403 never leads to a silent overwrite.
  *
- * @throws {S3KeyError} for an invalid folder or name; Error for a disallowed type
+ * @throws {S3KeyError} for an invalid folder or name
  */
 async function resolveUploadTarget(uploader: S3Uploader, folder: string | undefined, filename: string, overwrite = false): Promise<UploadTarget> {
   const name = normalizeS3Key(filename, { label: 'file name' });
-  // The uploader knows whether this guild opted in to HTML/Markdown (/s3 config allow_html, allow_md)
-  if (!uploader.isSupportedFileType(name)) {
-    const ext = name.includes('.') ? name.substring(name.lastIndexOf('.')) : '(none)';
-    const optIns = `${uploader.allowsHtml ? ', HTML' : ''}${uploader.allowsMarkdown ? ', Markdown' : ''}`;
-    const hint = (ext === '.md' || ext === '.markdown') && !uploader.allowsMarkdown
-      ? ' An admin can allow Markdown with `/s3 config allow_md enabled:true`.'
-      : '';
-    throw new Error(`File type ${ext} is not allowed. Allowed: images, PDF, text, JSON, ZIP, MP4, MP3, WAV${optIns}.${hint}`);
-  }
   const cleanFolder = folder ? normalizeS3Key(folder, { label: 'folder' }) : undefined;
   const requested = normalizeS3Key(cleanFolder ? `${cleanFolder}/${name}` : name);
 
@@ -1265,10 +1270,9 @@ async function handleS3ConfigCommands(interaction: CommandInteraction, bot: Bot,
       const rawDefaultFolder = interaction.options.getString('default_folder') || undefined;
       const autoShareToIRC = interaction.options.getBoolean('auto_share_to_irc') ?? false;
       const urlShortenerPrefix = interaction.options.getString('url_shortener_prefix') || undefined;
-      // Changed only by /s3 config allow_html / allow_md, so re-running set keeps the guild's choices
+      // Changed only by /s3 config allow_html, so re-running set keeps the guild's choice
       const previous = await bot.persistence?.getS3Config(guildId);
       const allowHtml = previous?.allowHtml ?? false;
-      const allowMarkdown = previous?.allowMarkdown ?? false;
 
       if (maxFileSizeMb < 1 || maxFileSizeMb > 500) {
         await interaction.editReply({ content: '❌ Max file size must be 1-500 MB.' });
@@ -1298,7 +1302,7 @@ async function handleS3ConfigCommands(interaction: CommandInteraction, bot: Bot,
       await bot.s3KeyStore.getOrCreate();
 
       try {
-        const s3Config: S3Config = { guildId, bucket, region, endpoint, accessKeyId, secretAccessKey, keyPrefix, publicUrlBase: undefined, forcePathStyle: !!endpoint, maxFileSizeMb, allowedRoles: undefined, defaultFolder, autoShareToIRC, urlShortenerPrefix, allowHtml, allowMarkdown, createdAt: Date.now(), updatedAt: Date.now() };
+        const s3Config: S3Config = { guildId, bucket, region, endpoint, accessKeyId, secretAccessKey, keyPrefix, publicUrlBase: undefined, forcePathStyle: !!endpoint, maxFileSizeMb, allowedRoles: undefined, defaultFolder, autoShareToIRC, urlShortenerPrefix, allowHtml, createdAt: Date.now(), updatedAt: Date.now() };
         if (!bot.persistence) throw new Error('Database not available');
         await bot.persistence.saveS3Config(s3Config);
 
@@ -1340,8 +1344,7 @@ async function handleS3ConfigCommands(interaction: CommandInteraction, bot: Bot,
         .addField('Bucket', config.bucket, true).addField('Region', config.region, true).addField('Max Size', `${config.maxFileSizeMb} MB`, true).setTimestamp();
       if (config.endpoint) embed.addField('Endpoint', config.endpoint, false);
       if (config.keyPrefix) embed.addField('Prefix', config.keyPrefix, true);
-      embed.addField('HTML uploads', config.allowHtml ? 'Allowed (served as text/html)' : 'Blocked', true);
-      embed.addField('Markdown uploads', config.allowMarkdown ? 'Allowed (served as plain text)' : 'Blocked', true);
+      embed.addField('HTML files', config.allowHtml ? 'Served as web pages' : 'Downloaded', true);
       embed.addField('Access Key', `${config.accessKeyId.substring(0, 8)}...`, true).addField('Secret', '••••••••', true);
       await interaction.editReply({ embeds: [embed] });
       break;
@@ -1356,24 +1359,9 @@ async function handleS3ConfigCommands(interaction: CommandInteraction, bot: Bot,
       await bot.persistence.saveS3Config({ ...config, allowHtml: enabled, updatedAt: Date.now() });
       await interaction.editReply({
         content: enabled
-          ? '✅ **HTML uploads allowed**\n\n`.html`/`.htm` files are stored as `text/html`, so their scripts run on the bucket\'s public domain. '
+          ? '✅ **HTML served as web pages**\n\n`.html`/`.htm` files are stored as `text/html`, so their scripts run on the bucket\'s public domain. '
             + 'Only use this when that domain serves nothing else (no other site, no cookies or logins). Already uploaded HTML files stay as they are: upload them again.'
-          : '✅ **HTML uploads blocked**\n\nHTML files already in the bucket are still served as pages: delete them, or rename them to `.txt` to serve them as text.'
-      });
-      break;
-    }
-
-    case 'allow_md': {
-      if (!bot.persistence) { await interaction.editReply({ content: '❌ Database not available.' }); return; }
-      const config = await bot.persistence.getS3Config(guildId);
-      if (!config) { await interaction.editReply({ content: '❌ Use `/s3 config set` first.' }); return; }
-
-      const enabled = interaction.options.getBoolean('enabled', true);
-      await bot.persistence.saveS3Config({ ...config, allowMarkdown: enabled, updatedAt: Date.now() });
-      await interaction.editReply({
-        content: enabled
-          ? '✅ **Markdown uploads allowed**\n\n`.md`/`.markdown` files are stored as UTF-8 plain text, so browsers show them as text.'
-          : '✅ **Markdown uploads blocked**\n\nMarkdown files already in the bucket stay available.'
+          : '✅ **HTML downloaded, not shown**\n\nNew `.html`/`.htm` files are stored as downloads. HTML files already in the bucket are still served as pages: upload them again with `overwrite:true`, or delete them.'
       });
       break;
     }
@@ -1410,7 +1398,7 @@ async function handleS3FilesCommands(interaction: CommandInteraction, bot: Bot, 
     case 'upload': {
       const attachment = interaction.options.getAttachment('file');
       if (!attachment) {
-        await interaction.editReply({ content: NO_ATTACHMENT_MESSAGE });
+        await replyNoAttachment(interaction);
         return;
       }
 
@@ -1556,11 +1544,6 @@ async function handleS3FilesCommands(interaction: CommandInteraction, bot: Bot, 
       try {
         const oldKey = normalizeS3Key(interaction.options.getString('old_key', true), { label: 'old key' });
         const newKey = normalizeS3Key(interaction.options.getString('new_key', true), { label: 'new key' });
-        // The new name decides the served Content-Type: same allow-list as uploads
-        if (!uploader.isSupportedFileType(newKey)) {
-          await interaction.editReply({ content: '❌ Rename failed: the new key has a file type that is not allowed.' });
-          return;
-        }
         await uploader.renameObject(oldKey, newKey);
         const newUrl = await uploader.getObjectUrl(newKey);
 
@@ -1722,7 +1705,7 @@ async function handleS3ShareCommand(interaction: CommandInteraction, bot: Bot): 
 
   const attachment = interaction.options.getAttachment('file');
   if (!attachment) {
-    await interaction.editReply({ content: NO_ATTACHMENT_MESSAGE });
+    await replyNoAttachment(interaction);
     return;
   }
 
@@ -1845,11 +1828,8 @@ export const s3Command: SlashCommand = {
           { type: 'BOOLEAN', name: 'auto_share_to_irc', description: 'Auto-share uploads to IRC (default: false)', required: false },
           { type: 'STRING', name: 'url_shortener_prefix', description: 'URL shortener prefix (e.g., https://short.link/)', required: false }
         ]},
-        { type: 'SUB_COMMAND', name: 'allow_html', description: 'Allow .html/.htm uploads served as web pages (only for a bucket domain used for nothing else)', options: [
-          { type: 'BOOLEAN', name: 'enabled', description: 'true: serve HTML as text/html; false: refuse HTML uploads (default)', required: true }
-        ]},
-        { type: 'SUB_COMMAND', name: 'allow_md', description: 'Allow .md/.markdown uploads (served as plain text)', options: [
-          { type: 'BOOLEAN', name: 'enabled', description: 'true: accept Markdown files; false: refuse them (default)', required: true }
+        { type: 'SUB_COMMAND', name: 'allow_html', description: 'Serve .html/.htm as web pages (only for a bucket domain used for nothing else)', options: [
+          { type: 'BOOLEAN', name: 'enabled', description: 'true: serve HTML as text/html; false: store HTML as a download (default)', required: true }
         ]},
         { type: 'SUB_COMMAND', name: 'view', description: 'View configuration' },
         { type: 'SUB_COMMAND', name: 'test', description: 'Test connection' },
@@ -1857,8 +1837,7 @@ export const s3Command: SlashCommand = {
       ]},
       { type: 'SUB_COMMAND_GROUP', name: 'files', description: 'File operations', options: [
         { type: 'SUB_COMMAND', name: 'upload', description: 'Upload file to S3', options: [
-          // Not required: see NO_ATTACHMENT_MESSAGE
-          { type: 'ATTACHMENT', name: 'file', description: 'File to upload', required: false },
+          { type: 'ATTACHMENT', name: 'file', description: 'File to upload', required: true },
           { type: 'STRING', name: 'folder', description: 'Optional folder', required: false },
           { type: 'STRING', name: 'name', description: 'Custom filename (default: original name)', required: false },
           { type: 'BOOLEAN', name: 'overwrite', description: 'Replace a file with the same name, keeping its URL (default: add a timestamp)', required: false }
@@ -1882,8 +1861,7 @@ export const s3Command: SlashCommand = {
         ]}
       ]},
       { type: 'SUB_COMMAND', name: 'share', description: 'Upload and share file in channel', options: [
-        // Not required: see NO_ATTACHMENT_MESSAGE
-        { type: 'ATTACHMENT', name: 'file', description: 'File to upload and share', required: false },
+        { type: 'ATTACHMENT', name: 'file', description: 'File to upload and share', required: true },
         { type: 'CHANNEL', name: 'channel', description: 'Target channel (default: current)', required: false },
         { type: 'STRING', name: 'message', description: 'Optional message/caption', required: false },
         { type: 'STRING', name: 'folder', description: 'Optional S3 folder', required: false },

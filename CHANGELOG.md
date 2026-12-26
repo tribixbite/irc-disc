@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+Upgrading notes: `/s3 config allow_md` is gone; Markdown and every other file type are
+accepted without it.
+
+### Changed
+- S3 uploads accept any file type (`.3mf`, `.stl`, no extension, ...), through `/s3`, the
+  Upload to S3 menu and bridged attachments. Images, PDF, plain text (`.txt`, `.md`,
+  `.csv`, `.log`), JSON, ZIP and common audio/video are served inline; every other type,
+  including `.svg`/`.xml`/`.js` and HTML without `allow_html`, is stored as
+  `application/octet-stream` with `Content-Disposition: attachment`, so it downloads and
+  cannot run script on the bucket domain. Renames set the headers for the new name.
+- `/s3 files upload` and `/s3 share`: the `file` option is required again. 1.7.0 made it
+  optional, after which Discord clients no longer opened the file picker and the bot
+  replied "No file received". The bot now logs the options it received when that reply
+  is sent.
+
+### Removed
+- `/s3 config allow_md` (the `allow_markdown` database column stays, unused).
+
 ## [1.7.0] - 2026-12-23
 
 Upgrading notes: `/irc-lists` and `/irc-command raw` are gone. Markdown uploads need

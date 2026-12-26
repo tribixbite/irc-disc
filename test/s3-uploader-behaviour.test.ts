@@ -85,14 +85,15 @@ describe('S3Uploader behaviour', () => {
     }
   });
 
-  it('rejects active-content file types such as .svg and .html', async () => {
+  it('accepts any file type, storing unknown and active-content types as downloads', async () => {
     const uploader = new S3Uploader({ ...config, rateLimiter: null });
-    for (const name of ['x.svg', 'x.html', 'x.xml', 'x']) {
-      const result = await uploader.uploadFile('u', Buffer.from('<svg/>'), 'a.png', name);
-      expect(result.success).toBe(false);
-      expect(result.error).toMatch(/not allowed/);
+    const names = ['part.3mf', 'x.svg', 'x.html', 'x.xml', 'x'];
+    for (const name of names) {
+      expect((await uploader.uploadFile('u', Buffer.from('<svg/>'), 'a.png', name)).success).toBe(true);
     }
-    expect(sent).toHaveLength(0);
+    expect(sent.map((c) => c.input)).toMatchObject(names.map((Key) => ({
+      Key, ContentType: 'application/octet-stream', ContentDisposition: 'attachment',
+    })));
   });
 
   it('sets Content-Type from the stored name, ignoring any type a caller passes', async () => {
@@ -102,8 +103,10 @@ describe('S3Uploader behaviour', () => {
     const upload = uploader.uploadFile.bind(uploader) as (...args: unknown[]) => ReturnType<S3Uploader['uploadFile']>;
     expect((await upload('u', Buffer.from('<script>'), 'a.txt', 'a.txt', 'text/html')).success).toBe(true);
     expect((await uploader.uploadFile('u', Buffer.from('x'), 'b.PNG')).success).toBe(true);
-    const types = sent.filter((c) => c.type === 'put').map((c) => c.input.ContentType);
-    expect(types).toEqual(['text/plain; charset=utf-8', 'image/png']);
+    const puts = sent.filter((c) => c.type === 'put').map((c) => c.input);
+    expect(puts.map((i) => i.ContentType)).toEqual(['text/plain; charset=utf-8', 'image/png']);
+    // inline types carry no Content-Disposition
+    expect(puts.map((i) => i.ContentDisposition)).toEqual([undefined, undefined]);
   });
 
   it('renames without an ACL when the bucket has ACLs disabled', async () => {
@@ -120,31 +123,26 @@ describe('S3Uploader behaviour', () => {
     expect(sent.at(-1)).toMatchObject({ type: 'delete', input: { Key: 'a.png' } });
   });
 
-  it('refuses HTML unless allowHtml is set', async () => {
+  it('serves HTML as a page only when allowHtml is set', async () => {
     const strict = new S3Uploader({ ...config, rateLimiter: null });
-    expect((await strict.uploadFile('u', Buffer.from('<p>'), 'a.html')).success).toBe(false);
-    await expect(strict.renameObject('a.txt', 'a.html')).rejects.toThrow(/not allowed/);
-    expect(sent).toHaveLength(0);
+    expect((await strict.uploadFile('u', Buffer.from('<p>'), 'a.html', 'a.html')).success).toBe(true);
     const html = new S3Uploader({ ...config, rateLimiter: null, allowHtml: true });
     expect((await html.uploadFile('u', Buffer.from('<p>'), 'a.html', 'a.htm')).success).toBe(true);
-    expect(sent[0].input).toMatchObject({ Key: 'a.htm', ContentType: 'text/html; charset=utf-8' });
+    expect(sent.map((c) => c.input)).toMatchObject([
+      { Key: 'a.html', ContentType: 'application/octet-stream', ContentDisposition: 'attachment' },
+      { Key: 'a.htm', ContentType: 'text/html; charset=utf-8' },
+    ]);
+    expect(sent[1].input.ContentDisposition).toBeUndefined();
   });
 
-  it('refuses Markdown unless allowMarkdown is set, then serves it as UTF-8 plain text', async () => {
-    const strict = new S3Uploader({ ...config, rateLimiter: null });
-    const refused = await strict.uploadFile('u', Buffer.from('# hi'), 'notes.md');
-    expect(refused.success).toBe(false);
-    expect(sent).toHaveLength(0);
-    const md = new S3Uploader({ ...config, rateLimiter: null, allowMarkdown: true });
-    expect(md.allowsMarkdown).toBe(true);
-    expect((await md.uploadFile('u', Buffer.from('# hi'), 'notes.md', 'notes.md')).success).toBe(true);
-    expect((await md.uploadFile('u', Buffer.from('# hi'), 'README.MARKDOWN', 'README.MARKDOWN')).success).toBe(true);
-    expect(sent.map((c) => c.input)).toMatchObject([
-      { Key: 'notes.md', ContentType: 'text/plain; charset=utf-8' },
-      { Key: 'README.MARKDOWN', ContentType: 'text/plain; charset=utf-8' },
-    ]);
-    // Markdown opt-in does not open the door to HTML
-    expect((await md.uploadFile('u', Buffer.from('<p>'), 'a.html')).success).toBe(false);
+  it('a rename sets the headers from the new name', async () => {
+    sendImpl.current = absent('b.html');
+    const uploader = new S3Uploader({ ...config, rateLimiter: null });
+    await uploader.renameObject('a.png', 'b.html');
+    const copy = sent.find((c) => c.type === 'copy');
+    expect(copy?.input).toMatchObject({
+      Key: 'b.html', MetadataDirective: 'REPLACE', ContentType: 'application/octet-stream', ContentDisposition: 'attachment',
+    });
   });
 
   describe('searchObjects', () => {

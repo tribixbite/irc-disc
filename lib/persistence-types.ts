@@ -47,14 +47,10 @@ export interface S3Config {
   /** URL shortener prefix (e.g. "https://short.link/"). */
   urlShortenerPrefix?: string;
   /**
-   * Accept `.html`/`.htm` uploads, served as `text/html` (`/s3 config allow_html`). Only
-   * safe when the bucket's public origin hosts nothing else.
+   * Serve `.html`/`.htm` as `text/html` (`/s3 config allow_html`); otherwise HTML is
+   * stored as a download. Only safe when the bucket's public origin hosts nothing else.
    */
   allowHtml: boolean;
-  /**
-   * Accept `.md`/`.markdown` uploads, served as UTF-8 plain text (`/s3 config allow_md`).
-   */
-  allowMarkdown: boolean;
   createdAt: number;
   updatedAt: number;
 }

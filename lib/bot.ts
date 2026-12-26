@@ -2821,12 +2821,7 @@ class Bot {
     }
 
     try {
-      // Check if file type is supported
-      if (!this.s3Uploader.isSupportedFileType(attachment.name || 'unknown')) {
-        logger.debug('Unsupported file type for S3 upload:', attachment.name);
-        return null;
-      }
-
+      // Any file type is accepted; the uploader decides how the bucket serves it (servedAs)
       // The whole file is buffered in memory before upload; larger files keep their
       // Discord CDN URL instead
       if (attachment.size > MAX_BRIDGED_S3_UPLOAD_BYTES) {

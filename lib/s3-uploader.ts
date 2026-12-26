@@ -19,43 +19,68 @@ import { publicOnlyLookup } from './url-safety';
 import { S3_MAX_KEY_BYTES, joinKeyPrefix, normalizeKeyPrefix, normalizeS3Key, stripKeyPrefix } from './s3-keys';
 
 /**
- * Extensions accepted for upload. Formats a browser would execute when opened from the
- * bucket's public URL (`.svg`, `.xml`, `.html`, ...) are deliberately absent: objects are
- * public-read, so such a file would be stored XSS on the bucket/CDN origin.
+ * Content types served inline (the browser shows or plays them). Every other extension is
+ * accepted too, but stored as `application/octet-stream` with `Content-Disposition:
+ * attachment`, so the browser downloads it (.3mf, .stl, .exe, .svg, ...). Formats a browser
+ * would execute when opened from the public URL (`.svg`, `.xml`, `.js`, HTML without the
+ * opt-in) are deliberately absent: objects are public-read, so serving those inline would be
+ * stored XSS on the bucket/CDN origin.
  */
-const SUPPORTED_UPLOAD_EXTENSIONS: ReadonlySet<string> = new Set([
-  '.jpg', '.jpeg', '.png', '.gif', '.webp', '.bmp', '.ico', '.tiff',
-  '.pdf', '.txt', '.json', '.zip', '.mp4', '.mp3', '.wav'
-]);
+const INLINE_CONTENT_TYPES: Readonly<Record<string, string>> = {
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.png': 'image/png',
+  '.gif': 'image/gif',
+  '.webp': 'image/webp',
+  '.avif': 'image/avif',
+  '.bmp': 'image/bmp',
+  '.ico': 'image/x-icon',
+  '.tiff': 'image/tiff',
+  '.pdf': 'application/pdf',
+  // charset: without it browsers guess, and UTF-8 text shows as mojibake. Markdown, CSV and
+  // logs are plain text so every browser shows them inline and nothing in them runs.
+  '.txt': 'text/plain; charset=utf-8',
+  '.md': 'text/plain; charset=utf-8',
+  '.markdown': 'text/plain; charset=utf-8',
+  '.csv': 'text/plain; charset=utf-8',
+  '.log': 'text/plain; charset=utf-8',
+  '.json': 'application/json',
+  '.zip': 'application/zip',
+  '.mp4': 'video/mp4',
+  '.webm': 'video/webm',
+  '.mov': 'video/quicktime',
+  '.mp3': 'audio/mpeg',
+  '.m4a': 'audio/mp4',
+  '.ogg': 'audio/ogg',
+  '.flac': 'audio/flac',
+  '.wav': 'audio/wav'
+};
 
 /**
- * HTML, accepted only when a guild opts in (`/s3 config allow_html`) and served as
- * `text/html`. Its scripts run in the bucket's (or CDN's) origin, so this is only safe
- * when that origin hosts nothing else: no other site, no cookies, no logins.
+ * HTML, served as `text/html` only when a guild opts in (`/s3 config allow_html`); without
+ * the opt-in it is stored as a download like any other unknown type. Its scripts run in the
+ * bucket's (or CDN's) origin, so serving it is only safe when that origin hosts nothing else:
+ * no other site, no cookies, no logins.
  */
-const HTML_UPLOAD_EXTENSIONS: ReadonlySet<string> = new Set(['.html', '.htm']);
+const HTML_EXTENSIONS: ReadonlySet<string> = new Set(['.html', '.htm']);
 
-/**
- * Markdown, accepted only when a guild opts in (`/s3 config allow_md`). Served as UTF-8
- * plain text: browsers show it inline (Firefox offers `text/markdown` as a download), and
- * plain text never runs anything.
- */
-const MARKDOWN_UPLOAD_EXTENSIONS: ReadonlySet<string> = new Set(['.md', '.markdown']);
-
-/** Options for {@link isSupportedUploadType}. */
-export interface UploadTypeOptions {
-  /** Also accept `.html`/`.htm` (see {@link HTML_UPLOAD_EXTENSIONS}). */
-  allowHtml?: boolean;
-  /** Also accept `.md`/`.markdown` (see {@link MARKDOWN_UPLOAD_EXTENSIONS}). */
-  allowMarkdown?: boolean;
+/** Headers that decide how the public bucket serves an object. */
+export interface ServedAs {
+  ContentType: string;
+  /** `attachment` for types the browser must download instead of showing. */
+  ContentDisposition?: string;
 }
 
-/** True if `filename`'s extension may be uploaded (see {@link SUPPORTED_UPLOAD_EXTENSIONS}). */
-export function isSupportedUploadType(filename: string, options: UploadTypeOptions = {}): boolean {
+/**
+ * How an object named `filename` is served. Decided by the stored name's extension only,
+ * never by the uploader's declared type (see {@link S3Uploader.uploadFile}).
+ */
+export function servedAs(filename: string, allowHtml = false): ServedAs {
   const ext = path.extname(filename).toLowerCase();
-  return SUPPORTED_UPLOAD_EXTENSIONS.has(ext)
-    || (options.allowHtml === true && HTML_UPLOAD_EXTENSIONS.has(ext))
-    || (options.allowMarkdown === true && MARKDOWN_UPLOAD_EXTENSIONS.has(ext));
+  if (allowHtml && HTML_EXTENSIONS.has(ext)) return { ContentType: 'text/html; charset=utf-8' };
+  const inline = INLINE_CONTENT_TYPES[ext];
+  if (inline) return { ContentType: inline };
+  return { ContentType: 'application/octet-stream', ContentDisposition: 'attachment' };
 }
 
 /**
@@ -96,10 +121,8 @@ export interface S3Config {
    * commands do, and create an uploader per call).
    */
   rateLimiter?: S3RateLimiter | null;
-  /** Accept `.html`/`.htm` uploads and renames (per-guild opt-in; see HTML_UPLOAD_EXTENSIONS). */
+  /** Serve `.html`/`.htm` as web pages (per-guild opt-in; see HTML_EXTENSIONS). */
   allowHtml?: boolean;
-  /** Accept `.md`/`.markdown` uploads and renames (per-guild opt-in; see MARKDOWN_UPLOAD_EXTENSIONS). */
-  allowMarkdown?: boolean;
   /**
    * Connect only to public addresses, checked on every connection (see publicOnlyLookup).
    * Set for endpoints a Discord admin chose, so a name re-pointed at a private address
@@ -247,8 +270,8 @@ export class S3Uploader {
   /**
    * Upload a file buffer to S3 with a custom filename.
    *
-   * The Content-Type always comes from the stored name's extension (see
-   * {@link SUPPORTED_UPLOAD_EXTENSIONS}), never from the caller: a Discord attachment's
+   * Any file type is accepted. The Content-Type always comes from the stored name's
+   * extension (see {@link servedAs}), never from the caller: a Discord attachment's
    * `contentType` is whatever the sender's client declared, so trusting it would let a
    * `.txt` be served as `text/html` from the public bucket.
    */
@@ -270,19 +293,15 @@ export class S3Uploader {
       const filename = normalizeS3Key(customFilename || this.generateFilename(originalFilename));
       const key = this.toFullKey(filename);
 
-      // The stored name decides the Content-Type the bucket serves, so check it, not
-      // just the original attachment name.
-      if (!this.isSupportedFileType(filename)) {
-        throw new Error(`File type not allowed: ${path.extname(filename) || '(no extension)'}`);
-      }
-
-      const contentType = this.getContentType(filename);
+      // The stored name, not the original attachment name, decides how the bucket serves it
+      const served = this.servedAs(filename);
+      const contentType = served.ContentType;
 
       await this.putPublicObject({
         Bucket: this.config.bucket,
         Key: key,
         Body: buffer,
-        ContentType: contentType,
+        ...served,
       });
 
       // Generate public URL
@@ -369,42 +388,6 @@ export class S3Uploader {
   }
 
   /**
-   * Detect content type based on file extension
-   */
-  private getContentType(filename: string): string {
-    const ext = path.extname(filename).toLowerCase();
-    
-    const mimeTypes: Record<string, string> = {
-      '.jpg': 'image/jpeg',
-      '.jpeg': 'image/jpeg',
-      '.png': 'image/png',
-      '.gif': 'image/gif',
-      '.webp': 'image/webp',
-      '.svg': 'image/svg+xml',
-      '.bmp': 'image/bmp',
-      '.ico': 'image/x-icon',
-      '.tiff': 'image/tiff',
-      '.pdf': 'application/pdf',
-      // charset: without it browsers guess, and UTF-8 text shows as mojibake
-      '.txt': 'text/plain; charset=utf-8',
-      '.json': 'application/json',
-      '.xml': 'application/xml',
-      '.zip': 'application/zip',
-      '.mp4': 'video/mp4',
-      '.mp3': 'audio/mpeg',
-      '.wav': 'audio/wav',
-      // Uploadable only with allowHtml
-      '.html': 'text/html; charset=utf-8',
-      '.htm': 'text/html; charset=utf-8',
-      // Uploadable only with allowMarkdown; plain text so every browser shows it inline
-      '.md': 'text/plain; charset=utf-8',
-      '.markdown': 'text/plain; charset=utf-8'
-    };
-
-    return mimeTypes[ext] || 'application/octet-stream';
-  }
-
-  /**
    * Validate S3 configuration
    */
   static validateConfig(config: Partial<S3Config>): { valid: boolean; errors: string[] } {
@@ -453,19 +436,14 @@ export class S3Uploader {
     }
   }
 
-  /** True when `.html`/`.htm` may be uploaded (per-guild opt-in). */
+  /** True when `.html`/`.htm` is served as a web page (per-guild opt-in). */
   get allowsHtml(): boolean {
     return this.config.allowHtml === true;
   }
 
-  /** True when `.md`/`.markdown` may be uploaded (per-guild opt-in). */
-  get allowsMarkdown(): boolean {
-    return this.config.allowMarkdown === true;
-  }
-
-  /** Check if a file type is supported for upload (HTML/Markdown only when opted in). */
-  isSupportedFileType(filename: string): boolean {
-    return isSupportedUploadType(filename, { allowHtml: this.config.allowHtml, allowMarkdown: this.config.allowMarkdown });
+  /** How this guild's bucket serves an object named `filename` (see {@link servedAs}). */
+  servedAs(filename: string): ServedAs {
+    return servedAs(filename, this.config.allowHtml === true);
   }
 
   /**
@@ -605,10 +583,6 @@ export class S3Uploader {
       const fullOldKey = this.toFullKey(oldKey);
       const fullNewKey = this.toFullKey(newKey);
 
-      // The new name decides what the bucket serves: same allow-list as uploads
-      if (!this.isSupportedFileType(newKey)) {
-        throw new Error(`File type not allowed: ${path.extname(newKey) || '(no extension)'}`);
-      }
       // Copy-then-delete onto the same key would delete the file
       if (fullOldKey === fullNewKey) {
         throw new Error('The new key is the same as the old key.');
@@ -622,14 +596,15 @@ export class S3Uploader {
       }
 
       // Copy object to new key. CopySource must be URL-encoded (spaces, unicode, '+').
-      // REPLACE sets the Content-Type from the new name; COPY would keep the old one, so an
-      // .html renamed to .txt would still be served as a page.
+      // REPLACE sets the headers from the new name; COPY would keep the old ones, so an
+      // .html renamed to .txt would still be served as a page. A name that is served
+      // inline gets no Content-Disposition, which REPLACE drops.
       await this.copyPublicObject({
         Bucket: this.config.bucket,
         CopySource: `${this.config.bucket}/${encodeKeyForUrl(fullOldKey)}`,
         Key: fullNewKey,
         MetadataDirective: 'REPLACE',
-        ContentType: this.getContentType(newKey)
+        ...this.servedAs(newKey)
       });
 
       // Delete old key

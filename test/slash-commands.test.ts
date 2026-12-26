@@ -38,12 +38,12 @@ describe('Slash Commands', () => {
     ]);
   });
 
-  it('marks the s3 upload/share file option optional (Discord refuses a dropped required attachment)', () => {
+  it('marks the s3 upload/share file option required, so clients open the file picker', () => {
     const s3 = slashCommands.find((c) => c.data.name === 's3')!.data as { options: Array<{ name: string; options?: Array<{ name: string; required?: boolean; options?: Array<{ name: string; required?: boolean }> }> }> };
     const upload = s3.options.find((o) => o.name === 'files')!.options!.find((o) => o.name === 'upload')!;
     const share = s3.options.find((o) => o.name === 'share')!;
-    expect(upload.options!.find((o) => o.name === 'file')!.required).toBe(false);
-    expect(share.options!.find((o) => o.name === 'file')!.required).toBe(false);
+    expect(upload.options!.find((o) => o.name === 'file')!.required).toBe(true);
+    expect(share.options!.find((o) => o.name === 'file')!.required).toBe(true);
   });
 
   it('irc-command no longer offers raw', () => {
@@ -77,7 +77,7 @@ describe('Slash Commands', () => {
     const configGroup = data.options!.find((opt) => opt.name === 'config');
     expect(configGroup).toBeDefined();
     expect(configGroup!.type).toBe('SUB_COMMAND_GROUP');
-    expect(configGroup!.options).toHaveLength(6); // set, allow_html, allow_md, view, test, remove
+    expect(configGroup!.options).toHaveLength(5); // set, allow_html, view, test, remove
 
     // Check files subcommand group
     const filesGroup = data.options!.find((opt) => opt.name === 'files');

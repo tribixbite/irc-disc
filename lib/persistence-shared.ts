@@ -84,6 +84,8 @@ export const SCHEMA_STATEMENTS: readonly string[] = [
     auto_share_to_irc INTEGER DEFAULT 0,
     url_shortener_prefix TEXT,
     allow_html INTEGER NOT NULL DEFAULT 0,
+    -- 1.7.0's Markdown opt-in; unused since every file type is accepted (kept: SQLite
+    -- cannot drop a column on every supported version)
     allow_markdown INTEGER NOT NULL DEFAULT 0,
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
@@ -111,7 +113,7 @@ export const COLUMN_MIGRATIONS: readonly ColumnMigration[] = [
   { table: 'guild_s3_configs', column: 'url_shortener_prefix', add: 'ALTER TABLE guild_s3_configs ADD COLUMN url_shortener_prefix TEXT' },
   // after 1.4.0: per-guild HTML opt-in (/s3 config allow_html)
   { table: 'guild_s3_configs', column: 'allow_html', add: 'ALTER TABLE guild_s3_configs ADD COLUMN allow_html INTEGER NOT NULL DEFAULT 0' },
-  // after 1.6.1: per-guild Markdown opt-in (/s3 config allow_md)
+  // after 1.6.1: per-guild Markdown opt-in (1.7.0 only; unused since, kept so every database has the same columns)
   { table: 'guild_s3_configs', column: 'allow_markdown', add: 'ALTER TABLE guild_s3_configs ADD COLUMN allow_markdown INTEGER NOT NULL DEFAULT 0' },
   // Bun-created databases (<= 1.4.x) lacked pm_threads.created_at; approximate it from the
   // last activity (ms -> s), the earliest time those rows are known to have existed.
@@ -195,8 +197,8 @@ export const SQL = {
     (guild_id, bucket, region, endpoint, access_key_id, secret_access_key_encrypted,
      key_prefix, public_url_base, force_path_style, max_file_size_mb, allowed_roles,
      default_folder, auto_share_to_irc, url_shortener_prefix, allow_html,
-     allow_markdown, created_at, updated_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+     created_at, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
             COALESCE((SELECT created_at FROM guild_s3_configs WHERE guild_id = ?), ?), ?)`,
   getS3Config: 'SELECT * FROM guild_s3_configs WHERE guild_id = ?',
   deleteS3Config: 'DELETE FROM guild_s3_configs WHERE guild_id = ?',
@@ -243,8 +245,6 @@ export interface S3ConfigRow {
   url_shortener_prefix: string | null;
   /** SQLite boolean (0 or 1). */
   allow_html: number;
-  /** SQLite boolean (0 or 1). */
-  allow_markdown: number;
   created_at: number;
   updated_at: number;
 }
@@ -302,7 +302,6 @@ export function s3ConfigParams(config: S3Config, now: number = Date.now()): SqlP
     config.autoShareToIRC ? 1 : 0,
     config.urlShortenerPrefix || null,
     config.allowHtml ? 1 : 0,
-    config.allowMarkdown ? 1 : 0,
     config.guildId, // COALESCE sub-select: keep the original created_at on replace
     now, // created_at if the row is new
     now, // updated_at always
@@ -327,7 +326,6 @@ export function s3ConfigFromRow(row: S3ConfigRow, encryptionKey: string): S3Conf
     autoShareToIRC: row.auto_share_to_irc === 1,
     urlShortenerPrefix: row.url_shortener_prefix || undefined,
     allowHtml: row.allow_html === 1,
-    allowMarkdown: row.allow_markdown === 1,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };

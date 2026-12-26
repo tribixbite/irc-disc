@@ -52,7 +52,6 @@ const s3Config: S3Config = {
   maxFileSizeMb: 10,
   autoShareToIRC: false,
   allowHtml: false,
-  allowMarkdown: false,
   createdAt: 0,
   updatedAt: 0,
 };
@@ -103,6 +102,7 @@ function makeInteraction(opts: FakeInteractionOptions) {
     deferred: false,
     replied: false,
     options: {
+      data: [],
       getSubcommandGroup: () => opts.group ?? null,
       getSubcommand: () => opts.subcommand,
       getString: (name: string) => opts.strings?.[name] ?? null,
@@ -212,12 +212,16 @@ describe('/s3 command', () => {
       expect(embed.fields.find((f) => f.name === 'Key')?.value).toBe('pics/cat.png');
     });
 
-    it.each(['evil.svg', 'page.html', 'noextension'])('rejects disallowed file type %s', async (name) => {
+    it.each(['part.3mf', 'evil.svg', 'page.html', 'noextension'])('uploads %s as a download', async (name) => {
+      sendImpl.current = async (cmd) =>
+        cmd.type === 'head'
+          ? Promise.reject(Object.assign(new Error('NotFound'), { name: 'NotFound', $metadata: { httpStatusCode: 404 } }))
+          : Promise.resolve({});
       const { interaction } = upload({ strings: { name } });
       await s3Command.execute(interaction as never, makeBot() as unknown as Bot);
-      expect(lastEdit(interaction)).toMatch(/is not allowed/);
-      expect(sent).toHaveLength(0);
-      expect(fetch).not.toHaveBeenCalled();
+      expect(sent.find((c) => c.type === 'put')?.input).toMatchObject({
+        Key: `g1/${name}`, ContentType: 'application/octet-stream', ContentDisposition: 'attachment',
+      });
     });
 
     it.each([
@@ -303,16 +307,14 @@ describe('/s3 command', () => {
       expect(put?.input).toMatchObject({ Key: `g1/${name}`, ContentType: 'text/html; charset=utf-8' });
     });
 
-    it('still refuses SVG and extensionless names with HTML allowed', async () => {
-      for (const name of ['evil.svg', 'noextension']) {
-        const { interaction } = makeInteraction({
-          group: 'files', subcommand: 'upload', strings: { name },
-          attachment: { name: 'x', size: 10, url: 'https://cdn.example/x' },
-        });
-        await s3Command.execute(interaction as never, htmlBot() as unknown as Bot);
-        expect(lastEdit(interaction)).toMatch(/is not allowed\. Allowed: .*HTML/);
-      }
-      expect(sent).toHaveLength(0);
+    it('still stores SVG as a download with HTML allowed', async () => {
+      sendImpl.current = notFound;
+      const { interaction } = makeInteraction({
+        group: 'files', subcommand: 'upload', strings: { name: 'evil.svg' },
+        attachment: { name: 'x', size: 10, url: 'https://cdn.example/x' },
+      });
+      await s3Command.execute(interaction as never, htmlBot() as unknown as Bot);
+      expect(sent.find((c) => c.type === 'put')?.input).toMatchObject({ ContentDisposition: 'attachment' });
     });
 
     it('allow_html saves the flag without touching the rest of the config', async () => {
@@ -320,25 +322,7 @@ describe('/s3 command', () => {
       const { interaction } = makeInteraction({ group: 'config', subcommand: 'allow_html', booleans: { enabled: true } });
       await s3Command.execute(interaction as never, bot as unknown as Bot);
       expect(bot.persistence.saveS3Config).toHaveBeenCalledWith({ ...s3Config, allowHtml: true, updatedAt: expect.any(Number) });
-      expect(lastEdit(interaction)).toMatch(/HTML uploads allowed/);
-    });
-
-    it('allow_md saves the flag without touching the rest of the config', async () => {
-      const bot = makeBot();
-      const { interaction } = makeInteraction({ group: 'config', subcommand: 'allow_md', booleans: { enabled: true } });
-      await s3Command.execute(interaction as never, bot as unknown as Bot);
-      expect(bot.persistence.saveS3Config).toHaveBeenCalledWith({ ...s3Config, allowMarkdown: true, updatedAt: expect.any(Number) });
-      expect(lastEdit(interaction)).toMatch(/Markdown uploads allowed/);
-    });
-
-    it('config set keeps the stored allow_md choice', async () => {
-      const bot = makeBot();
-      bot.persistence.getS3Config.mockResolvedValue({ ...s3Config, allowMarkdown: true });
-      const { interaction } = makeInteraction({
-        group: 'config', subcommand: 'set', strings: { bucket: 'b', region: 'us-east-1', access_key_id: 'AKIA', secret_access_key: 's' },
-      });
-      await s3Command.execute(interaction as never, bot as unknown as Bot);
-      expect(bot.persistence.saveS3Config).toHaveBeenCalledWith(expect.objectContaining({ allowMarkdown: true, allowHtml: false }));
+      expect(lastEdit(interaction)).toMatch(/HTML served as web pages/);
     });
 
     it('config set keeps the stored allow_html choice', async () => {
@@ -424,11 +408,14 @@ describe('/s3 command', () => {
     });
   });
 
-  it('files rename refuses a disallowed target type', async () => {
-    const { interaction } = makeInteraction({ group: 'files', subcommand: 'rename', strings: { old_key: 'a.png', new_key: 'a.svg' } });
+  it('files rename to an unknown type stores it as a download', async () => {
+    sendImpl.current = async (cmd) =>
+      cmd.type === 'head' && cmd.input.Key === 'g1/a.3mf'
+        ? Promise.reject(Object.assign(new Error('NotFound'), { name: 'NotFound', $metadata: { httpStatusCode: 404 } }))
+        : Promise.resolve({});
+    const { interaction } = makeInteraction({ group: 'files', subcommand: 'rename', strings: { old_key: 'a.png', new_key: 'a.3mf' } });
     await s3Command.execute(interaction as never, makeBot() as unknown as Bot);
-    expect(lastEdit(interaction)).toMatch(/not allowed/);
-    expect(sent).toHaveLength(0);
+    expect(sent.find((c) => c.type === 'copy')?.input).toMatchObject({ Key: 'g1/a.3mf', ContentDisposition: 'attachment' });
   });
 
   describe('config set', () => {
@@ -532,23 +519,20 @@ describe('"Upload to S3" message context menu', () => {
     expect(sent.filter((c) => c.type === 'put').map((c) => c.input.Key)).toEqual(['g1/cat.png']);
   });
 
-  it('reports each file separately: a refused type does not stop the others', async () => {
+  it('reports each file separately: a refused file does not stop the others', async () => {
     const interaction = makeMenuInteraction([
+      { filename: 'huge.3mf', url: 'https://cdn.discordapp.com/huge.3mf', size: 50 * 1024 * 1024 },
+      { filename: 'part.3mf', url: 'https://cdn.discordapp.com/part.3mf', size: 10 },
       { filename: 'notes.md', url: 'https://cdn.discordapp.com/notes.md', size: 10 },
-      { filename: 'cat.png', url: 'https://cdn.discordapp.com/cat.png', size: 10 },
     ]);
     await handleContextMenuCommand(interaction as never, makeBot() as unknown as Bot);
     const content = lastEdit(interaction);
-    expect(content).toMatch(/❌ `notes\.md`: File type \.md is not allowed\..*allow_md/);
-    expect(content).toMatch(/✅ `cat\.png`/);
-  });
-
-  it('accepts Markdown once the guild allows it', async () => {
-    const bot = makeBot();
-    bot.persistence.getS3Config.mockResolvedValue({ ...s3Config, allowMarkdown: true });
-    const interaction = makeMenuInteraction([{ filename: 'notes.md', url: 'https://cdn.discordapp.com/notes.md', size: 10 }]);
-    await handleContextMenuCommand(interaction as never, bot as unknown as Bot);
-    expect(sent.find((c) => c.type === 'put')?.input).toMatchObject({ Key: 'g1/notes.md', ContentType: 'text/plain; charset=utf-8' });
+    expect(content).toMatch(/❌ `huge\.3mf`/);
+    expect(content).toMatch(/✅ `part\.3mf`/);
+    expect(sent.filter((c) => c.type === 'put').map((c) => [c.input.Key, c.input.ContentType])).toEqual([
+      ['g1/part.3mf', 'application/octet-stream'],
+      ['g1/notes.md', 'text/plain; charset=utf-8'],
+    ]);
   });
 
   it('stops at 5 files (the per-user upload limit) and says how many were left', async () => {

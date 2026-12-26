@@ -417,20 +417,21 @@ Comprehensive S3 file storage management with per-guild configuration
   - Per-guild configuration with customizable bucket, region, endpoint, and key prefix
   - Configurable file size limit (1-500 MB, default 100)
   - Key names may not contain `.`/`..` segments, empty segments, backslashes or control
-    characters; uploads are limited to an allow-list of image, video, audio, PDF, text and
-    archive types (no `.svg`, `.html`, `.xml`, which could run script from the bucket)
+    characters
+  - Any file type can be uploaded (`.3mf`, `.stl`, `.exe`, no extension, ...). Images, PDF,
+    plain text (`.txt`, `.md`, `.csv`, `.log`), JSON, ZIP and common audio/video open in
+    the browser; every other type, including `.svg`, `.xml`, `.js` and HTML (unless
+    `allow_html` is on), is stored as `application/octet-stream` with
+    `Content-Disposition: attachment`, so the link downloads the file and nothing in it
+    runs on the bucket's domain
   - The stored Content-Type always follows the file extension, never the type the
     uploader's Discord client declared; `/s3 files rename` resets it for the new name
-- `allow_html enabled:<true|false>` - Allow `.html`/`.htm` uploads, served as
-  `text/html; charset=utf-8` so links open as web pages (default: off; `set` keeps the
-  current choice). The page's scripts run on the bucket's public domain, so enable it only
+- `allow_html enabled:<true|false>` - Serve `.html`/`.htm` as
+  `text/html; charset=utf-8` so links open as web pages (default: off, HTML is a download;
+  `set` keeps the current choice). The page's scripts run on the bucket's public domain, so enable it only
   when that domain (or `publicUrlBase` CDN) serves nothing else: no other site, cookies or
   logins. Bridged attachments never use it. Turning it off does not change HTML already
-  uploaded: delete those files or rename them to `.txt`
-- `allow_md enabled:<true|false>` - Allow `.md`/`.markdown` uploads (default: off; `set`
-  keeps the current choice). They are stored as `text/plain; charset=utf-8`, so every
-  browser shows the file as text (Firefox offers `text/markdown` as a download instead).
-  `.txt` files are also served with `charset=utf-8` from this version
+  uploaded: upload those files again with `overwrite:true`, or delete them
 - `view` - Display current S3 configuration (credentials hidden)
 - `test` - Test S3 connection and verify bucket access
 - `remove` - Delete S3 configuration for this server
@@ -482,14 +483,14 @@ Comprehensive S3 file storage management with per-guild configuration
 
 **If Discord says "Missing interaction application command option"**: Discord itself
 refused the command because your client sent it without the file (its upload had not
-finished or failed). The `file` option is optional for that reason: the bot then answers
-"No file received" instead. Try again, or use the message menu below.
+finished or failed); the bot never receives it. Try again, or post the file as a normal
+message and use the message menu below.
 
 **Upload to S3** (message menu: right-click a message, or long-press on mobile → Apps)
 - Uploads the files attached to an already posted message (up to 5, the per-user upload
   limit), using the default folder; a name that is already taken gets a timestamp, never
   overwritten. Each file counts toward the 5-per-10-minutes limit
-- Replies only to you with one line per file (URL, or why that file was refused)
+- Replies only to you with one line per file (URL, or why that file failed, e.g. too large)
 - Auto-shares to IRC when `auto_share_to_irc` is on, like `upload`
 - Takes no options, so it works when the `/s3` attachment option does not
 
