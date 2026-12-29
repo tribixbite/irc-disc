@@ -7,7 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [1.8.0] - 2026-12-29
+## [1.8.1] - 2026-12-29
+
+The v1.8.0 tag was never published: its CI failed on lint after the typescript-eslint update.
+This release has the same changes.
 
 Upgrading notes: `/s3 config allow_md` is gone; Markdown and every other file type are
 accepted without it.
