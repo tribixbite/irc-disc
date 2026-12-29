@@ -82,7 +82,7 @@ function applyEnvironmentOverrides(config: unknown): unknown {
 
   // SASL authentication
   if (process.env.IRC_SASL_USERNAME || process.env.IRC_SASL_PASSWORD) {
-    overridden.sasl = (overridden.sasl as Record<string, unknown> | undefined) || {};
+    overridden.sasl = (overridden.sasl) || {};
     const sasl = overridden.sasl as Record<string, unknown>;
     if (process.env.IRC_SASL_USERNAME) {
       sasl.username = process.env.IRC_SASL_USERNAME;
@@ -98,7 +98,7 @@ function applyEnvironmentOverrides(config: unknown): unknown {
   if (process.env.S3_ENDPOINT || process.env.S3_BUCKET ||
       process.env.S3_ACCESS_KEY_ID || process.env.S3_SECRET_ACCESS_KEY ||
       process.env.S3_REGION) {
-    overridden.s3 = (overridden.s3 as Record<string, unknown> | undefined) || {};
+    overridden.s3 = (overridden.s3) || {};
     const s3 = overridden.s3 as Record<string, unknown>;
 
     if (process.env.S3_ENDPOINT) {
@@ -230,7 +230,7 @@ export async function run(): Promise<void> {
     if (validatedConfig.logLevel && !process.env.LOG_LEVEL) {
       logger.level = validatedConfig.logLevel;
     }
-    const bot = await helpers.createBot(validatedConfig as Record<string, unknown>);
+    const bot = await helpers.createBot(validatedConfig);
 
     // Graceful shutdown handlers
     const shutdown = async (signal: string) => {

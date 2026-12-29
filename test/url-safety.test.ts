@@ -79,8 +79,8 @@ describe('createPublicOnlyLookup (connection-time check against DNS rebinding)',
   const run = async (addresses: string[], all: boolean) =>
     new Promise<{ err: NodeJS.ErrnoException | null; result: unknown; family?: number }>((resolve) => {
       const lookup = createPublicOnlyLookup(fakeDns(addresses) as never);
-      lookup('s3.example.com', { all } as never, ((err: NodeJS.ErrnoException | null, result: unknown, family?: number) =>
-        resolve({ err, result, family })) as never);
+      lookup('s3.example.com', { all }, ((err: NodeJS.ErrnoException | null, result: unknown, family?: number) =>
+        resolve({ err, result, family })));
     });
 
   it('passes public addresses through, single or all', async () => {
@@ -99,7 +99,7 @@ describe('createPublicOnlyLookup (connection-time check against DNS rebinding)',
   it('works as an https.Agent lookup: a re-pointed name never gets a connection', async () => {
     const agent = new https.Agent({ lookup: createPublicOnlyLookup(fakeDns(['127.0.0.1']) as never) });
     const error = await new Promise<NodeJS.ErrnoException>((resolve) => {
-      https.get({ host: 'rebound.example', port: 443, agent, timeout: 2000 }, () => resolve(new Error('connected') as never))
+      https.get({ host: 'rebound.example', port: 443, agent, timeout: 2000 }, () => resolve(new Error('connected')))
         .on('error', resolve);
     });
     expect(error.code).toBe('EPRIVATEADDRESS');
