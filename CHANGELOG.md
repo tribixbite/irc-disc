@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.8.0] - 2026-12-29
+
 Upgrading notes: `/s3 config allow_md` is gone; Markdown and every other file type are
 accepted without it.
 
@@ -21,6 +23,14 @@ accepted without it.
   optional, after which Discord clients no longer opened the file picker and the bot
   replied "No file received". The bot now logs the options it received when that reply
   is sent.
+
+### Fixed
+- `/s3 share`: the image preview and the Type field follow what the bucket serves, not
+  the type the sender's client declared (an `.svg` showed a broken preview).
+
+### Security
+- Dependency updates within range: `semver` 7.8.6, AWS SDK, typescript-eslint. `tar` (used
+  only when `sqlite3` installs its prebuilt binary) stays on 7.x, which `sqlite3` requires.
 
 ### Removed
 - `/s3 config allow_md` (the `allow_markdown` database column stays, unused).
