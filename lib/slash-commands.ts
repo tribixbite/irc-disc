@@ -1768,12 +1768,16 @@ async function handleS3ShareCommand(interaction: CommandInteraction, bot: Bot): 
       config.urlShortenerPrefix
     );
 
+    // What the bucket actually serves (decided by the stored name), not the type the
+    // sender's client declared: an .svg is stored as a download and cannot be previewed
+    const servedType = uploader.servedAs(target.key).ContentType;
+
     // Send visible message to Discord channel for chat history
     const shareEmbed = new MessageEmbed()
       .setTitle(`📎 File Shared: ${filename}`)
       .setColor('#00ff00')
       .addField('Size', `${(attachment.size / 1024).toFixed(2)} KB`, true)
-      .addField('Type', attachment.contentType || 'Unknown', true)
+      .addField('Type', servedType.split(';')[0], true)
       .addField('Shared by', `<@${interaction.user.id}>`, true)
       .addField('🔗 Download', result.url!, false)
       .setTimestamp();
@@ -1783,9 +1787,8 @@ async function handleS3ShareCommand(interaction: CommandInteraction, bot: Bot): 
       shareEmbed.setDescription(`*"${userMessage}"*`);
     }
 
-    // Add image preview if it's an image
-    const isImage = attachment.contentType?.startsWith('image/');
-    if (isImage && result.url) {
+    // Preview only what the bucket serves as an image
+    if (servedType.startsWith('image/') && result.url) {
       shareEmbed.setImage(result.url);
     }
 

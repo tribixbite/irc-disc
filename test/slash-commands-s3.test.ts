@@ -279,6 +279,23 @@ describe('/s3 command', () => {
     });
   });
 
+  it.each([
+    ['cat.png', 'image/png', true],
+    // Discord says image/svg+xml, but the bucket stores .svg as a download
+    ['logo.svg', 'application/octet-stream', false],
+  ])('share previews %s only if the bucket serves it as an image', async (name, type, preview) => {
+    const { interaction } = makeInteraction({
+      group: null, subcommand: 'share', booleans: { overwrite: true },
+      attachment: { name, size: 10, url: `https://cdn.example/${name}`, contentType: name.endsWith('.svg') ? 'image/svg+xml' : 'image/png' },
+    });
+    const send = vi.fn(async (_msg: unknown) => Promise.resolve());
+    Object.assign(interaction.channel, { send });
+    await s3Command.execute(interaction as never, makeBot() as unknown as Bot);
+    const embed = (send.mock.calls[0][0] as { embeds: Array<{ image: { url: string } | null; fields: Array<{ name: string; value: string }> }> }).embeds[0];
+    expect(embed.fields.find((f) => f.name === 'Type')?.value).toBe(type);
+    expect(Boolean(embed.image?.url)).toBe(preview);
+  });
+
   it('files info/delete use listed (relative) keys without doubling the prefix', async () => {
     const { interaction } = makeInteraction({ group: 'files', subcommand: 'info', strings: { key: 'pics/cat.png' } });
     await s3Command.execute(interaction as never, makeBot() as unknown as Bot);
