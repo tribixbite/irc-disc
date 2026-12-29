@@ -3,16 +3,27 @@
 Current state and open work. Older round-by-round history (v1.1–v1.3.9) lives in git
 history of this file (`git log -p WORKING.md`).
 
+## Status (2026-12-29)
+
+- Released `irc-disc@1.8.1` (tag v1.8.1, publish run 52626716794; v1.8.0 tag exists but its
+  CI failed on lint after the typescript-eslint 8.79 bump and was never published). Railway
+  deploy e4e6ac88: v1.8.1, 18 commands, IRC registered.
+- Also in 1.8.1: `/s3 share` preview/Type follow the served type; in-range dep updates
+  (semver 7.8.6, AWS SDK, typescript-eslint 8.79). Open: `tar` 7.x audit finding (fix is
+  8.x; sqlite3 needs ^7; install-time only). Not done: discord.js v14 (removes the
+  `addField` deprecation warning, 156 uses); IRC burst limit 5 lines/10 s dropped one
+  IRC user's lines on 2026-12-28 (configurable: `rateLimiting.burstLimit`).
+
 ## Status (2026-12-26)
 
-- Unreleased on main (local): any file type uploads (unknown/active types stored as
+- In 1.8.x: any file type uploads (unknown/active types stored as
   octet-stream + Content-Disposition: attachment); `/s3` `file` option required again;
   `allow_md` removed. Owner report: `/s3 files upload` said "No file received" on
   2026-12-26 23:16 UTC (log shows uploader init, no upload). Cause inferred: an optional
   attachment option is not shown by the client up front, so the command went without a
   file; the 2026-12-25 slash uploads (into `sx/`) did work. Not reproduced in a client.
   The bot now logs `/s3 arrived without a resolved attachment` with the option names.
-- [ ] Needs release + a real-client try of `/s3 files upload` with a .3mf.
+- [ ] Real-client try of `/s3 files upload` with a .3mf.
 
 ## Status (2026-12-23)
 
